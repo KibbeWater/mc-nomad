@@ -239,6 +239,105 @@ pub async fn ensure_homelab_running(
 }
 
 // =============================================================================
+// Warning countdown
+// =============================================================================
+
+/// Send a command to whichever MC server is currently active.
+/// Homelab-side: stdin to the local MC process.
+/// PC-side: ConsoleCommand forwarded to the agent.
+async fn send_active_mc_command(state: &Arc<RwLock<CoordinatorState>>, command: &str) {
+    let s = state.read().await;
+    match s.system_state {
+        SystemState::HomelabActive
+        | SystemState::MigratingToPc
+        | SystemState::Unstable => {
+            let homelab_mc = s.homelab_mc.clone();
+            drop(s);
+            let mut mc = homelab_mc.lock().await;
+            if mc.is_running() {
+                if let Err(e) = mc.send_command(command).await {
+                    warn!(error = %e, "Failed to send command to homelab MC");
+                }
+            }
+        }
+        SystemState::PcActive | SystemState::MigratingToHomelab => {
+            let msg = CoordinatorMessage {
+                payload: Some(coordinator_message::Payload::ConsoleCommand(ConsoleCommand {
+                    command: command.to_string(),
+                })),
+            };
+            if let Err(e) = s.send_to_agent(msg).await {
+                warn!(error = %e, "Failed to forward command to agent MC");
+            }
+        }
+    }
+}
+
+fn format_duration_human(secs: u64) -> String {
+    if secs >= 60 && secs % 60 == 0 {
+        let mins = secs / 60;
+        if mins == 1 { "1 minute".to_string() } else { format!("{mins} minutes") }
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+/// Run a countdown that sends in-game warnings at standard milestones.
+/// Returns `true` if the countdown completed, `false` if aborted (agent
+/// disconnected or state changed).
+async fn run_migration_countdown(
+    state: &Arc<RwLock<CoordinatorState>>,
+    total_secs: u64,
+    action: &str,
+    expected_states: &[SystemState],
+) -> bool {
+    if total_secs == 0 {
+        return true;
+    }
+
+    // Milestone times (seconds remaining) at which to warn players.
+    const MILESTONES: &[u64] = &[300, 240, 180, 120, 60, 30, 10, 5];
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(total_secs);
+
+    // Initial announcement
+    let msg = format!("say [Server] {action} in {}", format_duration_human(total_secs));
+    send_active_mc_command(state, &msg).await;
+
+    for &remaining in MILESTONES {
+        if remaining >= total_secs {
+            continue;
+        }
+        let announce_at = deadline - Duration::from_secs(remaining);
+        tokio::time::sleep_until(announce_at).await;
+
+        // Check that we should still continue
+        {
+            let s = state.read().await;
+            if !s.agent_connected || !expected_states.contains(&s.system_state) {
+                info!("Migration countdown aborted — state changed");
+                return false;
+            }
+        }
+
+        let msg = format!("say [Server] {action} in {}", format_duration_human(remaining));
+        send_active_mc_command(state, &msg).await;
+    }
+
+    // Wait for the deadline
+    tokio::time::sleep_until(deadline).await;
+
+    // Final validity check
+    let s = state.read().await;
+    if !s.agent_connected || !expected_states.contains(&s.system_state) {
+        info!("Migration countdown aborted — state changed at deadline");
+        return false;
+    }
+    true
+}
+
+// =============================================================================
 // Migrate: Homelab → PC
 // =============================================================================
 
@@ -246,6 +345,22 @@ pub async fn migrate_to_pc(
     state: &Arc<RwLock<CoordinatorState>>,
     registry: &Arc<RwLock<PluginRegistry>>,
 ) {
+    // Warning countdown before migration starts
+    let warning_secs = state.read().await.config.agent.migration_warning_secs;
+    if warning_secs > 0 {
+        info!(warning_secs, "Starting migration countdown");
+        let valid = run_migration_countdown(
+            state,
+            warning_secs,
+            "Server migrating",
+            &[SystemState::HomelabActive, SystemState::Unstable],
+        ).await;
+        if !valid {
+            warn!("Migration aborted — agent disconnected or state changed during countdown");
+            return;
+        }
+    }
+
     info!("Starting migration: Homelab → PC");
 
     // 1. Transition to MigratingToPc
@@ -513,6 +628,132 @@ pub async fn abort_migration_to_pc(
     let mut s = state.write().await;
     let _ = s.transition(&Trigger::AgentDisconnected { graceful: false }, &reg).await;
     info!("Abort complete: now HOMELAB_ACTIVE");
+}
+
+// =============================================================================
+// Graceful agent shutdown (CLI-triggered)
+// =============================================================================
+
+/// Warn players, stop PC MC, sync data, and recover homelab.
+/// Called via the GracefulShutdown control RPC.
+pub async fn graceful_agent_shutdown(
+    state: &Arc<RwLock<CoordinatorState>>,
+    registry: &Arc<RwLock<PluginRegistry>>,
+) {
+    let warning_secs = state.read().await.config.agent.migration_warning_secs;
+
+    // 1. Warning countdown (messages sent to PC MC via agent)
+    if warning_secs > 0 {
+        info!(warning_secs, "Starting graceful shutdown countdown");
+        let valid = run_migration_countdown(
+            state,
+            warning_secs,
+            "Server shutting down",
+            &[SystemState::PcActive],
+        ).await;
+        if !valid {
+            warn!("Graceful shutdown aborted — agent disconnected or state changed during countdown");
+            return;
+        }
+    }
+
+    // 2. Re-check state
+    {
+        let s = state.read().await;
+        if s.system_state != SystemState::PcActive || !s.agent_connected {
+            warn!("Graceful shutdown aborted — no longer PcActive or agent disconnected");
+            return;
+        }
+    }
+
+    info!("Countdown complete — stopping PC server");
+    send_active_mc_command(state, "say [Server] Shutting down now...").await;
+
+    let config = state.read().await.config.clone();
+
+    // 3. Tell agent to stop MC (save + stop)
+    {
+        let s = state.read().await;
+        let stop_timeout_ms = (config.minecraft.save_timeout_secs + 15) * 1000;
+        let cmd = CoordinatorMessage {
+            payload: Some(coordinator_message::Payload::StopServer(StopServer {
+                timeout_ms: stop_timeout_ms,
+                save_first: true,
+            })),
+        };
+        if let Err(e) = s.send_to_agent(cmd).await {
+            error!(error = %e, "Failed to send StopServer to agent");
+            return;
+        }
+    }
+
+    // 4. Wait for ServerStopped
+    let (tx, rx) = tokio::sync::oneshot::channel::<ServerStopped>();
+    state.write().await.pending_server_stopped = Some(tx);
+    match tokio::time::timeout(Duration::from_secs(120), rx).await {
+        Ok(Ok(stopped)) => {
+            info!(exit_code = stopped.exit_code, graceful = stopped.was_graceful, "Agent MC server stopped");
+        }
+        Ok(Err(_)) => warn!("ServerStopped channel dropped"),
+        Err(_) => warn!("Timed out waiting for agent MC to stop"),
+    }
+
+    // 5. Rsync PC → homelab
+    let rsync_runner = build_rsync_runner(&config);
+    let source = remote_rsync_path(&config);
+    let dest = local_rsync_path(&config);
+    info!(%source, %dest, "Graceful shutdown sync: PC → homelab");
+
+    let sync_ok = match rsync_runner.sync(&source, &dest, true).await {
+        Ok(result) => {
+            info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Shutdown sync complete");
+            let mut s = state.write().await;
+            s.last_successful_sync = Some(Utc::now());
+            s.sync_failure_reason = None;
+            s.shutdown_sync_completed = true;
+            drop(s);
+            registry.read().await.dispatch(&HookPoint::PostSync {
+                bytes_transferred: result.bytes_transferred,
+                duration_ms: result.duration_ms,
+            }).await;
+            true
+        }
+        Err(e) => {
+            error!(error = %e, "Graceful shutdown sync failed");
+            state.write().await.sync_failure_reason = Some(e.to_string());
+            false
+        }
+    };
+
+    if sync_ok {
+        // 6. Recover homelab
+        ensure_homelab_running(state, registry).await;
+
+        // 7. Transition to HomelabActive
+        let reg = registry.read().await;
+        let mut s = state.write().await;
+        if let Err(e) = s.transition(&Trigger::Reset, &reg).await {
+            error!(error = %e, "Failed to transition to HomelabActive after graceful shutdown");
+        }
+        reg.dispatch(&HookPoint::PostMigration {
+            from: SystemState::PcActive,
+            to: SystemState::HomelabActive,
+        }).await;
+        info!("Graceful shutdown complete: now HOMELAB_ACTIVE");
+    } else {
+        // Sync failed — enter Unstable
+        let reg = registry.read().await;
+        let mut s = state.write().await;
+        s.unstable_data_node = Some("pc".to_string());
+        let _ = s.transition(&Trigger::SyncFailed { reason: "graceful shutdown sync failed".into() }, &reg).await;
+        reg.dispatch(&HookPoint::Unstable { reason: "graceful shutdown sync failed".into() }).await;
+        drop(s);
+        drop(reg);
+        let config = state.read().await.config.clone();
+        let homelab_mc = state.read().await.homelab_mc.clone();
+        enter_unstable(&config, &homelab_mc).await;
+        warn!("Graceful shutdown sync failed — now UNSTABLE");
+    }
 }
 
 // =============================================================================

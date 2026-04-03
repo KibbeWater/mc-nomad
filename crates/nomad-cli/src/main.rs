@@ -49,6 +49,8 @@ enum Commands {
     },
     /// Force reset to HomelabActive (starts homelab MC, clears errors)
     Reset,
+    /// Gracefully shut down the PC server (warns players, syncs, recovers homelab)
+    Shutdown,
 }
 
 #[tokio::main]
@@ -140,6 +142,13 @@ async fn main() -> Result<()> {
         }
         Commands::Reset => {
             let resp = client.reset(Request::new(ResetRequest {})).await?.into_inner();
+            println!("{}: {}", if resp.accepted { "Accepted" } else { "Rejected" }, resp.message);
+        }
+        Commands::Shutdown => {
+            let resp = client
+                .graceful_shutdown(Request::new(GracefulShutdownRequest {}))
+                .await?
+                .into_inner();
             println!("{}: {}", if resp.accepted { "Accepted" } else { "Rejected" }, resp.message);
         }
         Commands::Check { .. } => unreachable!(),

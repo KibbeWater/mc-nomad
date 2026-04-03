@@ -48,6 +48,9 @@ pub struct MinecraftConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub heartbeat_timeout_secs: u64,
+    /// Seconds to warn players before a migration or graceful shutdown begins.
+    #[serde(default = "default_migration_warning")]
+    pub migration_warning_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,4 +168,7 @@ fn default_rsync_binary() -> String {
 }
 fn default_shutdown_timeout() -> u64 {
     30
+}
+fn default_migration_warning() -> u64 {
+    300
 }

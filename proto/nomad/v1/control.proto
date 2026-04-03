@@ -93,6 +93,15 @@ message GetEventsResponse {
     repeated Event events = 1;
 }
 
+// === Graceful Shutdown ===
+
+message GracefulShutdownRequest {}
+
+message GracefulShutdownResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
 // === Service ===
 
 service ControlService {
@@ -103,4 +112,5 @@ service ControlService {
     rpc WatchEvents(GetEventsRequest) returns (stream Event);
     rpc Reset(ResetRequest) returns (ResetResponse);
     rpc SendConsoleCommand(SendConsoleCommandRequest) returns (SendConsoleCommandResponse);
+    rpc GracefulShutdown(GracefulShutdownRequest) returns (GracefulShutdownResponse);
 }

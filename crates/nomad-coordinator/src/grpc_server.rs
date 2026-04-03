@@ -498,6 +498,44 @@ impl ControlService for ControlServiceImpl {
         }
     }
 
+    async fn graceful_shutdown(
+        &self,
+        _request: Request<GracefulShutdownRequest>,
+    ) -> Result<Response<GracefulShutdownResponse>, Status> {
+        info!("Graceful shutdown requested");
+
+        let (current, agent_connected) = {
+            let s = self.state.read().await;
+            (s.system_state, s.agent_connected)
+        };
+
+        if current != SystemState::PcActive {
+            return Ok(Response::new(GracefulShutdownResponse {
+                accepted: false,
+                message: format!("Cannot graceful shutdown: state is {current}, expected PC_ACTIVE"),
+            }));
+        }
+
+        if !agent_connected {
+            return Ok(Response::new(GracefulShutdownResponse {
+                accepted: false,
+                message: "Cannot graceful shutdown: no agent connected".into(),
+            }));
+        }
+
+        let state = self.state.clone();
+        let registry = self.registry.clone();
+        tokio::spawn(async move {
+            orchestrator::graceful_agent_shutdown(&state, &registry).await;
+        });
+
+        let warning_secs = self.state.read().await.config.agent.migration_warning_secs;
+        Ok(Response::new(GracefulShutdownResponse {
+            accepted: true,
+            message: format!("Graceful shutdown initiated ({warning_secs}s warning countdown)"),
+        }))
+    }
+
     async fn reset(
         &self,
         _request: Request<ResetRequest>,
