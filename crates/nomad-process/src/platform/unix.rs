@@ -2,7 +2,6 @@ use tokio::process::Command;
 
 pub fn configure_process(cmd: &mut Command) {
     // Create a new process group so we can signal the whole group
-    use std::os::unix::process::CommandExt;
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);
