@@ -1,5 +1,7 @@
 # mc-nomad
 
+[![CI](https://github.com/KibbeWater/mc-nomad/actions/workflows/ci.yml/badge.svg)](https://github.com/KibbeWater/mc-nomad/actions/workflows/ci.yml)
+
 **Automatic Minecraft server failover between two machines.**
 
 Run your Minecraft server on a powerful PC when it's available, and seamlessly fall back to an always-on homelab when it's not. Players connect to a single address and never need to change anything — migrations happen automatically with ~10-30s of downtime.
@@ -19,28 +21,51 @@ Players --> Velocity Proxy (homelab:25565) --> Active MC Server (homelab or PC)
 3. **PC shuts down** — the system detects the disconnect and migrates back to the homelab
 4. **Players auto-reconnect** — no DNS changes, no new server address, just a brief disconnect
 
-## Quick Start
+## Installation
 
-### Prerequisites
+### Download from Releases (recommended)
 
-- [Rust 1.80+](https://rustup.rs/) and [`protoc`](https://grpc.io/docs/protoc-installation/)
-- [Velocity Proxy](https://papermc.io/software/velocity) on the homelab
-- [Java 17+](https://adoptium.net/) and Gradle (for the Velocity plugin)
-- `rsync` on both machines (Linux: usually preinstalled; Windows: [cwRsync](https://itefix.net/cwrsync))
-- SSH access from the homelab to the PC (for rsync)
+Grab the latest binaries from the [Releases page](https://github.com/KibbeWater/mc-nomad/releases):
 
-### 1. Build
+| File | Contents |
+|---|---|
+| `mc-nomad-linux-x86_64.tar.gz` | `nomad-coordinator`, `nomad-agent`, `nomad-cli` + example configs |
+| `mc-nomad-windows-x86_64.zip` | Same, `.exe` versions |
+| `nomad-velocity-plugin-*.jar` | Velocity proxy plugin |
+
+**Linux (homelab):**
+
+```bash
+tar -xzf mc-nomad-linux-x86_64.tar.gz
+sudo mv nomad-coordinator nomad-cli /usr/local/bin/
+```
+
+**Windows (PC):**
+
+Extract the zip and place `nomad-agent.exe` somewhere permanent (e.g. `C:\mc-nomad\`).
+
+### Build from Source
+
+Requires [Rust 1.80+](https://rustup.rs/), [`protoc`](https://grpc.io/docs/protoc-installation/), [Java 17+](https://adoptium.net/), and Gradle.
 
 ```bash
 # Rust binaries
 cargo build --release
 
 # Velocity plugin
-cd velocity-plugin && ./gradlew build
+cd velocity-plugin && gradle build
 # -> build/libs/nomad-velocity-plugin-0.1.0.jar
 ```
 
-### 2. Configure
+## Quick Start
+
+### Prerequisites
+
+- [Velocity Proxy](https://papermc.io/software/velocity) on the homelab
+- `rsync` on both machines (Linux: usually preinstalled; Windows: [cwRsync](https://itefix.net/cwrsync))
+- SSH access from the homelab to the PC (for rsync)
+
+### 1. Configure
 
 Copy the example configs and adjust for your setup:
 
@@ -96,7 +121,7 @@ rcon_password = "changeme"
 rsync_binary = "C:\\Program Files\\cwRsync\\bin\\rsync.exe"
 ```
 
-### 3. Deploy
+### 2. Deploy
 
 1. Install the Velocity plugin JAR into your Velocity proxy's `plugins/` folder
 2. Start the coordinator on the homelab: `./nomad-coordinator -c coordinator.toml`
@@ -107,7 +132,6 @@ The coordinator starts the homelab MC server immediately. When the agent connect
 #### Coordinator as a systemd service (Linux)
 
 ```bash
-sudo cp target/release/nomad-coordinator /usr/local/bin/
 sudo mkdir -p /etc/mc-nomad
 sudo cp coordinator.toml /etc/mc-nomad/coordinator.toml
 ```
@@ -163,7 +187,7 @@ nssm start mc-nomad-agent
 
 NSSM sends a console ctrl event on stop, giving the agent up to 30 seconds to save the world and shut down the MC server before escalating.
 
-### 4. Manage
+### 3. Manage
 
 ```bash
 nomad-cli status              # Show current state

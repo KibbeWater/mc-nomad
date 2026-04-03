@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/nomad-coordinator dist/
+          cp target/release/nomad-agent dist/
+          cp target/release/nomad-cli dist/
+          cp config/coordinator.example.toml dist/
+          cp config/agent.example.toml dist/
+          cd dist && tar -czf ../mc-nomad-linux-x86_64.tar.gz *
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: mc-nomad-linux-x86_64.tar.gz
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/nomad-coordinator.exe dist/
+          cp target/release/nomad-agent.exe dist/
+          cp target/release/nomad-cli.exe dist/
+          cp config/coordinator.example.toml dist/
+          cp config/agent.example.toml dist/
+          cd dist && 7z a ../mc-nomad-windows-x86_64.zip *
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: mc-nomad-windows-x86_64.zip
+
+  build-plugin:
+    name: Build Velocity Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build plugin
+        run: cd velocity-plugin && gradle build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velocity-plugin
+          path: velocity-plugin/build/libs/nomad-velocity-plugin-*.jar
+
+  release:
+    name: Create Release
+    needs: [build-linux, build-windows, build-plugin]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/linux-x86_64/mc-nomad-linux-x86_64.tar.gz
+            artifacts/windows-x86_64/mc-nomad-windows-x86_64.zip
+            artifacts/velocity-plugin/nomad-velocity-plugin-*.jar
