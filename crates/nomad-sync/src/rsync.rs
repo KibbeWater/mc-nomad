@@ -1,0 +1,156 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+
+use thiserror::Error;
+use tokio::process::Command;
+use tracing::{debug, info, instrument, warn};
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("rsync failed with exit code {0}")]
+    RsyncFailed(ExitStatus),
+    #[error("rsync binary not found at {0}")]
+    BinaryNotFound(String),
+    #[error("max retries ({0}) exhausted")]
+    MaxRetries(u32),
+}
+
+pub struct SyncResult {
+    pub bytes_transferred: u64,
+    pub duration_ms: u64,
+}
+
+/// Builds and executes rsync commands for world data synchronization.
+pub struct RsyncRunner {
+    pub rsync_binary: String,
+    pub ssh_key: Option<PathBuf>,
+    pub exclude: Vec<String>,
+    pub max_retries: u32,
+}
+
+impl RsyncRunner {
+    pub fn new(rsync_binary: impl Into<String>) -> Self {
+        Self {
+            rsync_binary: rsync_binary.into(),
+            ssh_key: None,
+            exclude: Vec::new(),
+            max_retries: 3,
+        }
+    }
+
+    /// Run rsync from source to destination.
+    ///
+    /// - `source`: local path like `/opt/minecraft/server/`
+    /// - `destination`: remote path like `user@host:/opt/minecraft/server/` or local path
+    #[instrument(skip(self))]
+    pub async fn sync(
+        &self,
+        source: &str,
+        destination: &str,
+        delete: bool,
+    ) -> Result<SyncResult, SyncError> {
+        let start = std::time::Instant::now();
+
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            info!(attempt, source, destination, "Starting rsync");
+
+            let mut cmd = Command::new(&self.rsync_binary);
+            cmd.arg("-avz").arg("--stats");
+
+            if delete {
+                cmd.arg("--delete");
+            }
+
+            if let Some(ref key) = self.ssh_key {
+                cmd.arg("-e")
+                    .arg(format!("ssh -i {} -o StrictHostKeyChecking=no", key.display()));
+            }
+
+            for pattern in &self.exclude {
+                cmd.arg("--exclude").arg(pattern);
+            }
+
+            cmd.arg(source).arg(destination);
+
+            let output = cmd.output().await?;
+
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let bytes = parse_bytes_transferred(&stdout);
+                let duration_ms = start.elapsed().as_millis() as u64;
+                info!(bytes, duration_ms, "rsync completed successfully");
+                return Ok(SyncResult {
+                    bytes_transferred: bytes,
+                    duration_ms,
+                });
+            }
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(attempt, %stderr, status = ?output.status, "rsync attempt failed");
+
+            if attempt >= self.max_retries {
+                return Err(SyncError::MaxRetries(self.max_retries));
+            }
+        }
+    }
+
+    /// Convert a Windows path to a cwRsync-compatible Cygwin path.
+    ///
+    /// Example: `C:\Minecraft\server` → `/cygdrive/c/Minecraft/server`
+    pub fn to_cygwin_path(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        if s.len() >= 2 && s.as_bytes()[1] == b':' {
+            let drive = s.as_bytes()[0].to_ascii_lowercase() as char;
+            let rest = &s[2..].replace('\\', "/");
+            format!("/cygdrive/{drive}{rest}")
+        } else {
+            s.replace('\\', "/")
+        }
+    }
+}
+
+fn parse_bytes_transferred(stdout: &str) -> u64 {
+    // rsync --stats outputs a line like: "Total transferred file size: 1,234,567 bytes"
+    for line in stdout.lines() {
+        if line.contains("Total transferred file size") || line.contains("total size is") {
+            let nums: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = nums.parse::<u64>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cygwin_path_conversion() {
+        let path = Path::new(r"C:\Minecraft\server");
+        assert_eq!(
+            RsyncRunner::to_cygwin_path(path),
+            "/cygdrive/c/Minecraft/server"
+        );
+    }
+
+    #[test]
+    fn cygwin_path_lowercase_drive() {
+        let path = Path::new(r"D:\Games\mc");
+        assert_eq!(
+            RsyncRunner::to_cygwin_path(path),
+            "/cygdrive/d/Games/mc"
+        );
+    }
+
+    #[test]
+    fn parse_bytes_from_stats() {
+        let output = "Total transferred file size: 1,234,567 bytes\n";
+        assert_eq!(parse_bytes_transferred(output), 1234567);
+    }
+}

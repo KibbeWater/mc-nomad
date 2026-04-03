@@ -1,0 +1,14 @@
+[package]
+name = "nomad-plugin"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nomad-core = { workspace = true }
+nomad-notify = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }

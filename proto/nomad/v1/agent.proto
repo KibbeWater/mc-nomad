@@ -1,0 +1,101 @@
+syntax = "proto3";
+package nomad.v1;
+
+import "nomad/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+// === Agent → Coordinator messages ===
+
+message AgentMessage {
+    oneof payload {
+        Hello hello = 1;
+        Heartbeat heartbeat = 2;
+        ServerReady server_ready = 3;
+        ServerStopped server_stopped = 4;
+        SyncComplete sync_complete = 5;
+        ShuttingDown shutting_down = 6;
+        LinkSpeedReport link_speed_report = 7;
+    }
+}
+
+message Hello {
+    string agent_version = 1;
+    string hostname = 2;
+    string os = 3;
+    repeated string capabilities = 4;
+}
+
+message Heartbeat {
+    google.protobuf.Timestamp timestamp = 1;
+    ServerInfo server_info = 2;
+    optional double cpu_usage = 3;
+    optional uint64 memory_available_bytes = 4;
+}
+
+message ServerReady {
+    uint32 port = 1;
+    int32 pid = 2;
+}
+
+message ServerStopped {
+    int32 exit_code = 1;
+    bool was_graceful = 2;
+}
+
+message SyncComplete {
+    SyncResult result = 1;
+}
+
+message ShuttingDown {
+    string reason = 1;
+    uint64 time_remaining_ms = 2;
+}
+
+message LinkSpeedReport {
+    LinkSpeedResult result = 1;
+}
+
+// === Coordinator → Agent messages ===
+
+message CoordinatorMessage {
+    oneof payload {
+        StartServer start_server = 1;
+        StopServer stop_server = 2;
+        RunSync run_sync = 3;
+        Ping ping = 4;
+        MeasureLinkSpeed measure_link_speed = 5;
+    }
+}
+
+message StartServer {
+    map<string, string> config_overrides = 1;
+}
+
+message StopServer {
+    uint64 timeout_ms = 1;
+    bool save_first = 2;
+}
+
+message RunSync {
+    string source_path = 1;
+    string destination_host = 2;
+    string destination_path = 3;
+}
+
+message Ping {
+    google.protobuf.Timestamp timestamp = 1;
+}
+
+message MeasureLinkSpeed {
+    string target_host = 1;
+    uint32 target_port = 2;
+    uint64 test_size_bytes = 3;
+}
+
+// === Service ===
+
+service AgentService {
+    // Bidirectional stream: agent sends heartbeats/status,
+    // coordinator sends commands.
+    rpc Channel(stream AgentMessage) returns (stream CoordinatorMessage);
+}

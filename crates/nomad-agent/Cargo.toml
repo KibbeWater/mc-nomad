@@ -1,0 +1,23 @@
+[package]
+name = "nomad-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nomad-proto = { workspace = true }
+nomad-core = { workspace = true }
+nomad-process = { workspace = true }
+nomad-sync = { workspace = true }
+nomad-plugin = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio-stream = { workspace = true }
+prost-types = { workspace = true }
+hostname = { workspace = true }

@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nomad-proto",
+    "crates/nomad-core",
+    "crates/nomad-rcon",
+    "crates/nomad-proxy",
+    "crates/nomad-sync",
+    "crates/nomad-process",
+    "crates/nomad-plugin",
+    "crates/nomad-notify",
+    "crates/nomad-coordinator",
+    "crates/nomad-agent",
+    "crates/nomad-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/mc-nomad/mc-nomad"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# gRPC
+tonic = "0.13"
+prost = "0.13"
+prost-types = "0.13"
+tonic-build = "0.13"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# HTTP client (webhooks, Seq)
+reqwest = { version = "0.12", features = ["json"] }
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Async traits
+async-trait = "0.1"
+
+# Streaming
+async-stream = "0.3"
+tokio-stream = "0.1"
+
+# Misc
+uuid = { version = "1", features = ["v4", "serde"] }
+hostname = "0.4"
+
+# Internal crates
+nomad-proto = { path = "crates/nomad-proto" }
+nomad-core = { path = "crates/nomad-core" }
+nomad-rcon = { path = "crates/nomad-rcon" }
+nomad-proxy = { path = "crates/nomad-proxy" }
+nomad-sync = { path = "crates/nomad-sync" }
+nomad-process = { path = "crates/nomad-process" }
+nomad-plugin = { path = "crates/nomad-plugin" }
+nomad-notify = { path = "crates/nomad-notify" }

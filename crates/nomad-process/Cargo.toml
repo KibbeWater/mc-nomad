@@ -1,0 +1,10 @@
+[package]
+name = "nomad-process"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nomad-core = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

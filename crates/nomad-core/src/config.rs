@@ -1,0 +1,148 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Top-level coordinator configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinatorConfig {
+    pub general: GeneralConfig,
+    pub proxy: ProxyConfig,
+    pub grpc: GrpcConfig,
+    pub minecraft: MinecraftConfig,
+    pub agent: AgentConfig,
+    pub sync: SyncConfig,
+    #[serde(default)]
+    pub snapshots: SnapshotConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    pub state_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    /// Address of the Velocity plugin's command port.
+    pub velocity_command_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrpcConfig {
+    pub agent_listen: String,
+    pub control_listen: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MinecraftConfig {
+    pub server_dir: PathBuf,
+    pub start_command: String,
+    pub rcon_port: u16,
+    pub rcon_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub heartbeat_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncConfig {
+    pub rsync_binary: String,
+    #[serde(default)]
+    pub ssh_key: Option<PathBuf>,
+    #[serde(default = "default_periodic_sync_interval")]
+    pub periodic_sync_interval_secs: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
+    #[serde(default = "default_retention_count")]
+    pub retention_count: u32,
+}
+
+impl Default for SnapshotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: None,
+            retention_count: default_retention_count(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    #[serde(default)]
+    pub seq: Option<SeqConfig>,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: default_log_format(),
+            seq: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeqConfig {
+    pub endpoint: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// Top-level agent configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentNodeConfig {
+    pub general: AgentGeneralConfig,
+    pub minecraft: MinecraftConfig,
+    pub sync: AgentSyncConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentGeneralConfig {
+    pub coordinator_address: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSyncConfig {
+    #[serde(default = "default_rsync_binary")]
+    pub rsync_binary: String,
+}
+
+fn default_periodic_sync_interval() -> u64 {
+    300
+}
+fn default_max_retries() -> u32 {
+    3
+}
+fn default_retention_count() -> u32 {
+    3
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_log_format() -> String {
+    "pretty".into()
+}
+fn default_rsync_binary() -> String {
+    "rsync".into()
+}

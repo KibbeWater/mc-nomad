@@ -1,0 +1,43 @@
+syntax = "proto3";
+package nomad.v1;
+
+import "google/protobuf/timestamp.proto";
+
+enum SystemState {
+    SYSTEM_STATE_UNSPECIFIED = 0;
+    HOMELAB_ACTIVE = 1;
+    MIGRATING_TO_PC = 2;
+    PC_ACTIVE = 3;
+    MIGRATING_TO_HOMELAB = 4;
+    DEGRADED = 5;
+}
+
+enum McServerStatus {
+    MC_SERVER_STATUS_UNSPECIFIED = 0;
+    STOPPED = 1;
+    STARTING = 2;
+    RUNNING = 3;
+    STOPPING = 4;
+    ERRORED = 5;
+}
+
+message ServerInfo {
+    McServerStatus status = 1;
+    optional uint32 player_count = 2;
+    optional uint32 max_players = 3;
+    optional int32 pid = 4;
+    optional uint32 port = 5;
+}
+
+message SyncResult {
+    bool success = 1;
+    uint64 bytes_transferred = 2;
+    uint64 duration_ms = 3;
+    optional string error_message = 4;
+}
+
+message LinkSpeedResult {
+    uint64 bandwidth_bytes_per_sec = 1;
+    uint64 latency_us = 2;
+    google.protobuf.Timestamp measured_at = 3;
+}

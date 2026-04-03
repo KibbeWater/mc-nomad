@@ -1,0 +1,15 @@
+[general]
+coordinator_address = "homelab.local:9800"
+
+[minecraft]
+server_dir = "C:\\Minecraft\\server"
+start_command = "java -Xmx48G -jar server.jar --nogui"
+rcon_port = 25575
+rcon_password = "changeme"
+
+[sync]
+rsync_binary = "C:\\Program Files\\cwRsync\\bin\\rsync.exe"
+
+[logging]
+level = "info"
+format = "pretty"

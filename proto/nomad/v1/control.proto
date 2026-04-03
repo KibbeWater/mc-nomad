@@ -1,0 +1,72 @@
+syntax = "proto3";
+package nomad.v1;
+
+import "nomad/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+// === Status ===
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+    SystemState state = 1;
+    google.protobuf.Timestamp state_since = 2;
+    bool agent_connected = 3;
+    optional string agent_hostname = 4;
+    ServerInfo active_server = 5;
+    optional LinkSpeedResult last_link_speed = 6;
+}
+
+// === Migration ===
+
+message ForceMigrateRequest {
+    MigrateTarget target = 1;
+}
+
+enum MigrateTarget {
+    MIGRATE_TARGET_UNSPECIFIED = 0;
+    MIGRATE_TARGET_HOMELAB = 1;
+    MIGRATE_TARGET_PC = 2;
+}
+
+message ForceMigrateResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// === Sync ===
+
+message ForceSyncRequest {}
+
+message ForceSyncResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
+// === Events ===
+
+message GetEventsRequest {
+    uint32 limit = 1;
+}
+
+message Event {
+    string id = 1;
+    string event_type = 2;
+    string message = 3;
+    google.protobuf.Timestamp timestamp = 4;
+    map<string, string> metadata = 5;
+}
+
+message GetEventsResponse {
+    repeated Event events = 1;
+}
+
+// === Service ===
+
+service ControlService {
+    rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+    rpc ForceMigrate(ForceMigrateRequest) returns (ForceMigrateResponse);
+    rpc ForceSync(ForceSyncRequest) returns (ForceSyncResponse);
+    rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+    rpc WatchEvents(GetEventsRequest) returns (stream Event);
+}
