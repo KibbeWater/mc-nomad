@@ -1,49 +1,45 @@
 # mc-nomad Velocity proxy configuration
 # Players connect to :25565, traffic is routed to the active backend.
-
 # Bind to all interfaces on the standard MC port
 bind = "0.0.0.0:25565"
-
 # Velocity handles auth — MC servers run in offline mode behind the proxy
 online-mode = true
-
 # Modern forwarding sends player info securely to Paper backends
 player-info-forwarding-mode = "modern"
-
 # Show current player count from the active backend
 show-ping-requests = true
-
-# Motd shown in server list
-motd = "<aqua>mc-nomad</aqua> <gray>|</gray> <green>Failover Server"
-
+# What should be the MOTD? This gets displayed when the player adds your server to
+# their server list. Only MiniMessage format is accepted.
+motd = "\\<aqua>mc-nomad\\</aqua> \\<gray>|\\</gray> \\<green>Failover Server"
 show-max-players = 20
+forced-hosts = {}
+#If you are using modern or BungeeGuard IP forwarding, configure a file that contains a unique secret here.
+#The file is expected to be UTF-8 encoded and not empty.
+forwarding-secret-file = "forwarding.secret"
+config-version = "2.7"
+#Should the proxy enforce the new public key security standard? By default, this is on.
+force-key-authentication = true
 
 [servers]
-# Homelab backend — always available, lower resources
-homelab = "127.0.0.1:25566"
-
-# PC backend — available when the main PC is online
-pc = "127.0.0.1:25567"
-
-# Default: try homelab first (nomad plugin overrides this dynamically)
-try = ["homelab"]
-
-[forced-hosts]
+	# PC backend — available when the main PC is online
+	pc = "127.0.0.1:25567"
+	# Default: try homelab first (nomad plugin overrides this dynamically)
+	try = ["homelab"]
+	# Homelab backend — always available, lower resources
+	homelab = "127.0.0.1:25566"
 # No forced hosts needed — nomad plugin handles routing
-
 [advanced]
-# Compression threshold — match your MC server setting (default 256)
-compression-threshold = 256
-
-# Connection timeout in ms
-connection-timeout = 5000
-
-# Read timeout in ms
-read-timeout = 30000
-
-# Keep the proxy lightweight
-haproxy-protocol = false
-
+	# Connection timeout in ms
+	connection-timeout = 5000
+	# Read timeout in ms
+	read-timeout = 30000
+	#Allows players transferred from other hosts via the
+	#Transfer packet (Minecraft 1.20.5) to be received.
+	accepts-transfers = false
+	# Keep the proxy lightweight
+	haproxy-protocol = false
+	# Compression threshold — match your MC server setting (default 256)
+	compression-threshold = 256
 [query]
-enabled = false
-port = 25565
+	port = 25565
+	enabled = false

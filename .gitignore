@@ -21,21 +21,25 @@ Thumbs.db
 *.env
 credentials.json
 
-# Example runtime files (JARs, worlds, logs, caches)
-example/**/*.jar
-example/**/world*/
-example/**/logs/
-example/**/crash-reports/
-example/**/libraries/
-example/**/versions/
-example/**/cache/
-example/**/config/
-example/**/*.json
-!example/**/server.properties
-!example/**/eula.txt
-!example/**/velocity.toml
-!example/**/forwarding.secret
-!example/**/.gitkeep
+# Example servers — ignore everything, negate what we ship
+example/homelab-server/*
+example/pc-server/*
+example/velocity/*
+!example/homelab-server/server.properties
+!example/homelab-server/eula.txt
+!example/homelab-server/start.*
+!example/pc-server/server.properties
+!example/pc-server/eula.txt
+!example/pc-server/start.*
+!example/velocity/velocity.toml
+!example/velocity/forwarding.secret
+!example/velocity/start.*
+!example/velocity/plugins/
+example/velocity/plugins/*
+!example/velocity/plugins/.gitkeep
+
+# Test environment (created at runtime)
+/test-env/
 
 # Local testing overrides
 config/testing/**/*.local.toml
