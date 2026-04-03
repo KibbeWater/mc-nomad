@@ -20,3 +20,6 @@ Thumbs.db
 # Secrets
 *.env
 credentials.json
+
+# AI
+.claude/
