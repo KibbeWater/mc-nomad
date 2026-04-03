@@ -1,103 +1,55 @@
 # mc-nomad
 
-A two-node failover system that automatically migrates a Minecraft server between a homelab (always-on, limited resources) and a main PC (powerful, intermittently available). Players connect to a single stable address and experience seamless transitions with minimal downtime.
+**Automatic Minecraft server failover between two machines.**
 
-## How it works
+Run your Minecraft server on a powerful PC when it's available, and seamlessly fall back to an always-on homelab when it's not. Players connect to a single address and never need to change anything — migrations happen automatically with ~10-30s of downtime.
 
-```
-Players → Velocity Proxy (homelab:25565) → Active MC Server (homelab or PC)
-```
+## Why?
 
-1. **Homelab is always on**, running the Minecraft server by default
-2. **When a powerful PC comes online**, the agent connects to the coordinator and triggers a migration — the world is synced via rsync, the server starts on the PC, and Velocity routes players to it
-3. **When the PC shuts down** (gracefully or not), the system migrates back to the homelab automatically
-4. **Players see a brief disconnect** (~10-30s) during migration and auto-reconnect — no DNS changes, no re-joining a different address
+If you have a beefy gaming PC that isn't always on, and a modest homelab that is, you've probably wished you could get the best of both: the PC's power when you're around, and the homelab's reliability when you're not. mc-nomad does exactly that — it watches for your PC to come online, migrates the world over, and routes players to it. When the PC shuts down, everything moves back automatically.
 
-## Architecture
+## How It Works
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                    HOMELAB (always-on)               │
-│                                                      │
-│  ┌──────────────┐  ┌───────────────┐  ┌───────────┐ │
-│  │   Velocity   │  │  Coordinator  │  │ MC Server │ │
-│  │   Proxy      │◄─┤  (Rust)       ├──┤ (fallback)│ │
-│  │  :25565      │  │  gRPC :9800   │  │  :25566   │ │
-│  └──────────────┘  └───────┬───────┘  └───────────┘ │
-└────────────────────────────┼────────────────────────┘
-                             │ gRPC (bidirectional stream)
-                             │ rsync over SSH
-┌────────────────────────────┼────────────────────────┐
-│                    MAIN PC (intermittent)             │
-│                            │                         │
-│                    ┌───────┴───────┐  ┌───────────┐ │
-│                    │    Agent      │  │ MC Server │ │
-│                    │    (Rust)     ├──┤ (primary) │ │
-│                    │              │  │  :25565   │ │
-│                    └──────────────┘  └───────────┘ │
-└─────────────────────────────────────────────────────┘
+Players --> Velocity Proxy (homelab:25565) --> Active MC Server (homelab or PC)
 ```
 
-## State Machine
+1. **Homelab runs by default** — the Minecraft server is always available here
+2. **PC comes online** — the agent connects, the world syncs via rsync, the server starts on the PC, and Velocity reroutes players
+3. **PC shuts down** — the system detects the disconnect and migrates back to the homelab
+4. **Players auto-reconnect** — no DNS changes, no new server address, just a brief disconnect
 
-| State | Description |
-|---|---|
-| `HOMELAB_ACTIVE` | Steady state — MC running on homelab |
-| `MIGRATING_TO_PC` | Handoff in progress to the main PC |
-| `PC_ACTIVE` | Steady state — MC running on main PC |
-| `MIGRATING_TO_HOMELAB` | Handoff in progress back to homelab |
-| `DEGRADED` | Error state — manual intervention needed |
+## Quick Start
 
-## Project Structure
+### Prerequisites
 
-This is a Rust monorepo with a Java Velocity plugin:
+- [Rust 1.80+](https://rustup.rs/) and [`protoc`](https://grpc.io/docs/protoc-installation/)
+- [Velocity Proxy](https://papermc.io/software/velocity) on the homelab
+- [Java 17+](https://adoptium.net/) and Gradle (for the Velocity plugin)
+- `rsync` on both machines (Linux: usually preinstalled; Windows: [cwRsync](https://itefix.net/cwrsync))
+- SSH access from the homelab to the PC (for rsync)
 
-```
-mc-nomad/
-├── crates/
-│   ├── nomad-proto/          # gRPC/protobuf definitions & codegen
-│   ├── nomad-core/           # State machine, config, events, errors
-│   ├── nomad-rcon/           # Async Minecraft RCON client
-│   ├── nomad-proxy/          # Velocity plugin management client
-│   ├── nomad-sync/           # rsync orchestration, snapshots, link-speed
-│   ├── nomad-process/        # Cross-platform MC process manager
-│   ├── nomad-plugin/         # Plugin system (trait-based) + built-ins
-│   ├── nomad-notify/         # Webhook & Seq notification clients
-│   ├── nomad-coordinator/    # Coordinator binary
-│   ├── nomad-agent/          # Agent binary
-│   └── nomad-cli/            # CLI tool
-├── velocity-plugin/          # Java Velocity proxy plugin
-├── proto/                    # Protobuf service definitions
-└── config/                   # Example configuration files
-```
-
-## Building
-
-### Requirements
-
-- Rust 1.80+ (stable)
-- `protoc` (Protocol Buffers compiler)
-- Java 17+ and Gradle (for the Velocity plugin)
-
-### Rust workspace
+### 1. Build
 
 ```bash
-cargo build            # Build all crates
-cargo test             # Run all tests
-cargo build --release  # Release build
+# Rust binaries
+cargo build --release
+
+# Velocity plugin
+cd velocity-plugin && ./gradlew build
+# -> build/libs/nomad-velocity-plugin-0.1.0.jar
 ```
 
-### Velocity plugin
+### 2. Configure
+
+Copy the example configs and adjust for your setup:
 
 ```bash
-cd velocity-plugin
-./gradlew build
-# Output: build/libs/nomad-velocity-plugin-0.1.0.jar
+cp config/coordinator.example.toml coordinator.toml   # Homelab
+cp config/agent.example.toml agent.toml               # PC
 ```
 
-## Configuration
-
-### Coordinator (`coordinator.toml`)
+**Homelab** (`coordinator.toml`):
 
 ```toml
 [general]
@@ -107,8 +59,8 @@ state_file = "/var/lib/mc-nomad/state.json"
 velocity_command_addr = "127.0.0.1:9802"
 
 [grpc]
-agent_listen = "0.0.0.0:9800"
-control_listen = "127.0.0.1:9801"
+agent_listen = "0.0.0.0:9800"       # Agent connects here
+control_listen = "127.0.0.1:9801"   # CLI connects here
 
 [minecraft]
 server_dir = "/opt/minecraft/server"
@@ -121,13 +73,14 @@ heartbeat_timeout_secs = 15
 
 [sync]
 rsync_binary = "rsync"
+remote_server_dir = "/opt/minecraft/server"   # MC dir on the PC
+remote_host = "user@192.168.1.50"
 ssh_key = "/home/mc/.ssh/id_ed25519"
 periodic_sync_interval_secs = 300
 max_retries = 3
-exclude = ["*.log", "crash-reports/"]
 ```
 
-### Agent (`agent.toml`)
+**PC** (`agent.toml`):
 
 ```toml
 [general]
@@ -143,29 +96,174 @@ rcon_password = "changeme"
 rsync_binary = "C:\\Program Files\\cwRsync\\bin\\rsync.exe"
 ```
 
-## CLI Usage
+### 3. Deploy
+
+1. Install the Velocity plugin JAR into your Velocity proxy's `plugins/` folder
+2. Start the coordinator on the homelab: `./nomad-coordinator -c coordinator.toml`
+3. Start the agent on the PC: `./nomad-agent -c agent.toml`
+
+The coordinator starts the homelab MC server immediately. When the agent connects, migration happens automatically.
+
+#### Coordinator as a systemd service (Linux)
 
 ```bash
-nomad-cli status                 # Show current system state
-nomad-cli migrate homelab        # Force migration to homelab
-nomad-cli migrate pc             # Force migration to PC
-nomad-cli sync                   # Force a sync operation
-nomad-cli events --limit 50      # Show recent events
+sudo cp target/release/nomad-coordinator /usr/local/bin/
+sudo mkdir -p /etc/mc-nomad
+sudo cp coordinator.toml /etc/mc-nomad/coordinator.toml
 ```
+
+Create `/etc/systemd/system/mc-nomad-coordinator.service`:
+
+```ini
+[Unit]
+Description=mc-nomad Coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mc
+ExecStart=/usr/local/bin/nomad-coordinator -c /etc/mc-nomad/coordinator.toml
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now mc-nomad-coordinator
+```
+
+#### Agent autostart on Windows
+
+1. Press `Win+R`, type `shell:startup`, and press Enter
+2. Create a shortcut in the folder that opened, pointing to:
+   ```
+   "C:\path\to\nomad-agent.exe" -c "C:\path\to\agent.toml"
+   ```
+3. Right-click the shortcut > Properties > set **Run** to **Minimized**
+
+The agent will start automatically when you log in. When your PC shuts down, the coordinator detects the lost heartbeat and migrates back to the homelab.
+
+Alternatively, to run as a Windows service, use [NSSM](https://nssm.cc/):
+
+```powershell
+nssm install mc-nomad-agent "C:\path\to\nomad-agent.exe" "-c C:\path\to\agent.toml"
+nssm set mc-nomad-agent Start SERVICE_AUTO_START
+nssm set mc-nomad-agent AppStopMethodConsole 30000
+nssm set mc-nomad-agent AppStopMethodWindow 30000
+nssm set mc-nomad-agent AppStopMethodThreads 30000
+nssm start mc-nomad-agent
+```
+
+NSSM sends a console ctrl event on stop, giving the agent up to 30 seconds to save the world and shut down the MC server before escalating.
+
+### 4. Manage
+
+```bash
+nomad-cli status              # Show current state
+nomad-cli migrate homelab     # Force migration to homelab
+nomad-cli migrate pc          # Force migration to PC
+nomad-cli sync                # Trigger a manual sync
+nomad-cli events --limit 50   # View recent events
+```
+
+## Sync Filtering
+
+By default, server-specific files are excluded from sync so each machine keeps its own config:
+
+`server.properties`, `eula.txt`, `session.lock`, `*.log`, `logs/`, `crash-reports/`
+
+You can customize this with advanced filter options in `coordinator.toml`:
+
+```toml
+[sync]
+# Add extra excludes on top of defaults
+exclude = ["my-custom-file.txt"]
+
+# Or disable defaults and manage the list yourself
+# no_default_excludes = true
+
+# Or switch to whitelist mode — ONLY sync these patterns
+# [sync.filter]
+# mode = "include"
+# patterns = ["world/", "world_nether/", "world_the_end/", "plugins/"]
+```
+
+## Architecture
+
+```
++---------------------------------------------------------+
+|                   HOMELAB (always-on)                    |
+|                                                         |
+|  +------------+   +---------------+   +---------------+ |
+|  |  Velocity  |   | Coordinator   |   |   MC Server   | |
+|  |   Proxy    |<--| (Rust)        |-->|  (fallback)   | |
+|  |  :25565    |   | gRPC :9800    |   |    :25566     | |
+|  +------------+   +-------+-------+   +---------------+ |
++--------------------------+|+----------------------------+
+                           ||| gRPC + rsync over SSH
++--------------------------+|+----------------------------+
+|                  MAIN PC (intermittent)                  |
+|                          |||                             |
+|                   +------+v+------+   +---------------+ |
+|                   |     Agent     |   |   MC Server   | |
+|                   |    (Rust)     |-->|   (primary)   | |
+|                   +---------------+   +---------------+ |
++---------------------------------------------------------+
+```
+
+| State | Description |
+|---|---|
+| `HOMELAB_ACTIVE` | Steady state — MC running on homelab |
+| `MIGRATING_TO_PC` | Handoff in progress to the PC |
+| `PC_ACTIVE` | Steady state — MC running on PC |
+| `MIGRATING_TO_HOMELAB` | Handoff in progress back to homelab |
+| `DEGRADED` | Error state — needs manual intervention |
 
 ## Features
 
-- **Velocity Proxy integration** — players connect to a single address; backend switching is handled by Velocity with seamless player redirection
-- **gRPC bidirectional streaming** — agent-coordinator communication over a persistent connection with heartbeat monitoring
-- **rsync world sync** — delta-based file transfer over SSH, periodic background sync to minimize data loss
-- **Cross-platform** — coordinator targets Linux, agent supports both Linux and Windows
-- **RCON integration** — `save-all` before sync, `stop` for graceful shutdown, `say` for player notifications
-- **Plugin system** — trait-based compiled plugins for extending behavior at lifecycle hook points
-- **Discord webhooks** — built-in plugin for migration/error notifications
-- **Seq logging** — structured CLEF-format log ingestion for centralized observability
-- **Link-speed measurement** — measure node-to-node throughput to estimate sync times
-- **Rolling snapshots** — compressed backups of the last N successful syncs for disaster recovery
+- **Single player-facing address** — Velocity Proxy handles backend switching transparently
+- **Automatic migration** — no manual steps; PC on = migrate there, PC off = migrate back
+- **rsync delta sync** — only changed blocks transfer over SSH, with periodic background sync
+- **Cross-platform** — coordinator runs on Linux, agent supports Linux and Windows
+- **Graceful shutdown** — player warnings, `save-all`, world sync before any transition
+- **Rolling snapshots** — compressed backups of the last N syncs for disaster recovery
+- **Discord notifications** — built-in webhook plugin for migration and error alerts
+- **Structured logging** — optional Seq integration for centralized observability
+- **CLI control** — force migrations, trigger syncs, inspect state
+- **Plugin system** — extend behavior at lifecycle hooks with compiled Rust plugins
 - **Crash recovery** — state persisted to disk; coordinator resumes correctly after restart
+
+## Project Structure
+
+```
+mc-nomad/
++-- crates/
+|   +-- nomad-coordinator/    # Coordinator binary (homelab)
+|   +-- nomad-agent/          # Agent binary (PC)
+|   +-- nomad-cli/            # CLI tool
+|   +-- nomad-core/           # State machine, config, shared types
+|   +-- nomad-sync/           # rsync orchestration & snapshots
+|   +-- nomad-rcon/           # Async Minecraft RCON client
+|   +-- nomad-proxy/          # Velocity plugin client
+|   +-- nomad-process/        # Cross-platform process manager
+|   +-- nomad-plugin/         # Plugin system & built-in plugins
+|   +-- nomad-notify/         # Webhook & Seq notifications
+|   +-- nomad-proto/          # Protobuf/gRPC definitions
++-- velocity-plugin/          # Java Velocity proxy plugin
++-- proto/                    # .proto service definitions
++-- config/                   # Example configuration files
+```
+
+## Contributing
+
+Contributions are welcome! Please open an issue to discuss larger changes before submitting a PR.
 
 ## License
 
