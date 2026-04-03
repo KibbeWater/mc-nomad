@@ -254,10 +254,8 @@ async fn send_active_mc_command(state: &Arc<RwLock<CoordinatorState>>, command: 
             let homelab_mc = s.homelab_mc.clone();
             drop(s);
             let mut mc = homelab_mc.lock().await;
-            if mc.is_running() {
-                if let Err(e) = mc.send_command(command).await {
-                    warn!(error = %e, "Failed to send command to homelab MC");
-                }
+            if mc.is_running() && let Err(e) = mc.send_command(command).await {
+                warn!(error = %e, "Failed to send command to homelab MC");
             }
         }
         SystemState::PcActive | SystemState::MigratingToHomelab => {
@@ -274,7 +272,7 @@ async fn send_active_mc_command(state: &Arc<RwLock<CoordinatorState>>, command: 
 }
 
 fn format_duration_human(secs: u64) -> String {
-    if secs >= 60 && secs % 60 == 0 {
+    if secs >= 60 && secs.is_multiple_of(60) {
         let mins = secs / 60;
         if mins == 1 { "1 minute".to_string() } else { format!("{mins} minutes") }
     } else {
