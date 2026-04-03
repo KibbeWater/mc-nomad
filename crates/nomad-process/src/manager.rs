@@ -47,10 +47,8 @@ impl McProcessManager {
     /// so MC output is clearly distinguishable from nomad's own log lines.
     /// stdin is piped so commands can be sent via [`send_command`].
     pub async fn start(&mut self) -> Result<u32, ProcessError> {
-        if let Some(ref child) = self.child {
-            if let Some(pid) = child.id() {
-                return Err(ProcessError::AlreadyRunning(pid));
-            }
+        if let Some(pid) = self.child.as_ref().and_then(|c| c.id()) {
+            return Err(ProcessError::AlreadyRunning(pid));
         }
 
         let parts: Vec<&str> = self.start_command.split_whitespace().collect();
