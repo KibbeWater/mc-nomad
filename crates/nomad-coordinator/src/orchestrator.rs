@@ -50,6 +50,20 @@ pub struct CoordinatorState {
     pub last_successful_sync: Option<DateTime<Utc>>,
     pub sync_failure_reason: Option<String>,
 
+    /// Set when agent sends ShuttingDown — suppresses heartbeat failover
+    /// and tells the disconnect handler the shutdown was coordinated.
+    pub agent_shutting_down: bool,
+
+    /// Set after the coordinator successfully syncs during a graceful shutdown,
+    /// so the disconnect handler can skip a redundant rsync.
+    pub shutdown_sync_completed: bool,
+
+    /// Which node held the latest world data when we last entered Unstable.
+    /// "pc" means the PC's data is current (e.g. PC→homelab sync failed),
+    /// "homelab" means homelab's data is current (e.g. homelab→PC sync failed).
+    /// Used to avoid overwriting current data on reconnect.
+    pub unstable_data_node: Option<String>,
+
     /// Event history ring buffer.
     pub events: std::collections::VecDeque<Event>,
 }
@@ -73,6 +87,9 @@ impl CoordinatorState {
             pending_sync_complete: None,
             last_successful_sync: None,
             sync_failure_reason: None,
+            agent_shutting_down: false,
+            shutdown_sync_completed: false,
+            unstable_data_node: None,
             events: std::collections::VecDeque::with_capacity(200),
         }
     }
@@ -256,9 +273,17 @@ pub async fn migrate_to_pc(
     let rcon_addr = SocketAddr::from(([127, 0, 0, 1], config.minecraft.rcon_port));
     let save_timeout = Duration::from_secs(config.minecraft.save_timeout_secs);
     if let Err(e) = rcon_save_and_stop(rcon_addr, &config.minecraft.rcon_password, save_timeout).await {
-        warn!(error = %e, "RCON save/stop failed, force-stopping process");
+        warn!(error = %e, "RCON save/stop failed, falling back to stdin commands");
         let mut mc = homelab_mc.lock().await;
-        let _ = mc.stop(Duration::from_secs(10)).await;
+        // stdin fallback: send save-all + stop directly to the server process
+        if mc.is_running() {
+            info!("Sending save-all via stdin");
+            let _ = mc.send_command("save-all").await;
+            // Give the server time to flush chunks to disk
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            info!("Sending stop via stdin");
+            let _ = mc.send_command("stop").await;
+        }
     }
 
     // 4. Wait for homelab MC to exit
@@ -269,34 +294,54 @@ pub async fn migrate_to_pc(
         }
     }
 
+    // Brief delay for Windows to release file handles (session.lock, etc.)
+    #[cfg(windows)]
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
     // 5. Rsync homelab → PC
-    let rsync_runner = build_rsync_runner(&config);
-    let source = local_rsync_path(&config);
-    let destination = remote_rsync_path(&config);
-    info!(%source, %destination, "Starting rsync homelab → PC");
-    match rsync_runner.sync(&source, &destination, true).await {
-        Ok(result) => {
-            info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Rsync complete");
-            let mut s = state.write().await;
-            s.last_successful_sync = Some(Utc::now());
-            s.sync_failure_reason = None;
-            drop(s);
-            registry.read().await.dispatch(&HookPoint::PostSync {
-                bytes_transferred: result.bytes_transferred,
-                duration_ms: result.duration_ms,
-            }).await;
-        }
-        Err(e) => {
-            error!(error = %e, "Rsync failed — entering Unstable (no server will run)");
-            let reg = registry.read().await;
-            let mut s = state.write().await;
-            s.sync_failure_reason = Some(e.to_string());
-            let _ = s.transition(&Trigger::SyncFailed { reason: e.to_string() }, &reg).await;
-            reg.dispatch(&HookPoint::Unstable { reason: e.to_string() }).await;
-            drop(s);
-            drop(reg);
-            enter_unstable(&state.read().await.config.clone(), &state.read().await.homelab_mc.clone()).await;
-            return;
+    //    Skip if recovering from Unstable where PC already has the latest data
+    //    (e.g. PC→homelab sync failed on previous disconnect).
+    let skip_sync = {
+        let s = state.read().await;
+        s.unstable_data_node.as_deref() == Some("pc")
+    };
+
+    if skip_sync {
+        info!("Skipping rsync homelab → PC — PC already has the latest data (recovering from Unstable)");
+        let mut s = state.write().await;
+        s.unstable_data_node = None;
+    } else {
+        let rsync_runner = build_rsync_runner(&config);
+        let source = local_rsync_path(&config);
+        let destination = remote_rsync_path(&config);
+        info!(%source, %destination, "Starting rsync homelab → PC");
+        match rsync_runner.sync(&source, &destination, true).await {
+            Ok(result) => {
+                info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Rsync complete");
+                let mut s = state.write().await;
+                s.last_successful_sync = Some(Utc::now());
+                s.sync_failure_reason = None;
+                s.unstable_data_node = None;
+                drop(s);
+                registry.read().await.dispatch(&HookPoint::PostSync {
+                    bytes_transferred: result.bytes_transferred,
+                    duration_ms: result.duration_ms,
+                }).await;
+            }
+            Err(e) => {
+                error!(error = %e, "Rsync failed — entering Unstable (no server will run)");
+                let reg = registry.read().await;
+                let mut s = state.write().await;
+                s.sync_failure_reason = Some(e.to_string());
+                // Homelab was the active server → it has the latest data
+                s.unstable_data_node = Some("homelab".to_string());
+                let _ = s.transition(&Trigger::SyncFailed { reason: e.to_string() }, &reg).await;
+                reg.dispatch(&HookPoint::Unstable { reason: e.to_string() }).await;
+                drop(s);
+                drop(reg);
+                enter_unstable(&state.read().await.config.clone(), &state.read().await.homelab_mc.clone()).await;
+                return;
+            }
         }
     }
 
@@ -371,8 +416,9 @@ pub async fn migrate_to_homelab(
     state: &Arc<RwLock<CoordinatorState>>,
     registry: &Arc<RwLock<PluginRegistry>>,
     graceful: bool,
+    sync_already_done: bool,
 ) {
-    info!(graceful, "Starting migration: PC → Homelab");
+    info!(graceful, sync_already_done, "Starting migration: PC → Homelab");
 
     // 1. Transition to MigratingToHomelab
     {
@@ -391,11 +437,13 @@ pub async fn migrate_to_homelab(
     let config = state.read().await.config.clone();
     let _ = set_velocity_status(&config, ProxyStatus::Migrating).await;
 
-    // 2. Rsync PC → homelab (best effort)
+    // 2. Rsync PC → homelab (skip if already done during graceful shutdown)
     let mut sync_failed = false;
     let mut sync_error: Option<String> = None;
 
-    {
+    if sync_already_done {
+        info!("Skipping rsync — already completed during graceful shutdown");
+    } else {
         let rsync_runner = build_rsync_runner(&config);
         let source = remote_rsync_path(&config);
         let destination = local_rsync_path(&config);
@@ -427,6 +475,8 @@ pub async fn migrate_to_homelab(
         {
             let reg = registry.read().await;
             let mut s = state.write().await;
+            // PC was the active server → it has the latest data
+            s.unstable_data_node = Some("pc".to_string());
             let _ = s.transition(&Trigger::SyncFailed { reason: reason.clone() }, &reg).await;
             reg.dispatch(&HookPoint::Unstable { reason: reason.clone() }).await;
         }
@@ -511,6 +561,11 @@ pub fn build_rsync_runner(config: &CoordinatorConfig) -> RsyncRunner {
     runner.ssh_key = config.sync.ssh_key.clone();
     runner.max_retries = config.sync.max_retries;
     runner.exclude = config.sync.exclude.clone();
+    // session.lock is a runtime lock file held by the MC server process —
+    // it must never be synced (causes "resource busy" on Windows).
+    if !runner.exclude.iter().any(|e| e == "session.lock") {
+        runner.exclude.push("session.lock".to_string());
+    }
     runner
 }
 

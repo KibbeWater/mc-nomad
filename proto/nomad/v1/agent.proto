@@ -65,7 +65,12 @@ message CoordinatorMessage {
         Ping ping = 4;
         MeasureLinkSpeed measure_link_speed = 5;
         ConsoleCommand console_command = 6;
+        ShutdownAck shutdown_ack = 7;
     }
+}
+
+message ShutdownAck {
+    bool sync_complete = 1;
 }
 
 message ConsoleCommand {

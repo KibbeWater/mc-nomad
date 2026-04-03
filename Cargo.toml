@@ -58,6 +58,7 @@ async-trait = "0.1"
 # Streaming
 async-stream = "0.3"
 tokio-stream = "0.1"
+tokio-util = "0.7"
 
 # Misc
 uuid = { version = "1", features = ["v4", "serde"] }

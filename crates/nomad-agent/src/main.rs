@@ -39,18 +39,10 @@ async fn main() -> Result<()> {
     // Set up OS shutdown hook
     let shutdown_rx = shutdown::register_shutdown_hook();
 
-    // Connect to coordinator
+    // Connect to coordinator — shutdown signal is handled inside the loop
     let coordinator_addr = format!("http://{}", config.general.coordinator_address);
-    let client_handle = tokio::spawn(async move {
-        grpc_client::run_agent_loop(&coordinator_addr, &config).await
-    });
+    grpc_client::run_agent_loop(&coordinator_addr, &config, shutdown_rx).await?;
 
-    tokio::select! {
-        r = client_handle => { r??; }
-        _ = shutdown_rx => {
-            info!("Shutdown signal received, notifying coordinator...");
-        }
-    }
-
+    info!("Agent shutdown complete");
     Ok(())
 }

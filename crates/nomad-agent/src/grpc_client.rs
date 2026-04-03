@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::StreamExt;
-use tonic::Request;
+use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
 use nomad_core::config::AgentNodeConfig;
@@ -12,7 +13,11 @@ use nomad_proto::nomad::v1::*;
 
 use crate::executor::Executor;
 
-pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) -> Result<()> {
+pub async fn run_agent_loop(
+    coordinator_addr: &str,
+    config: &AgentNodeConfig,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<()> {
     info!(addr = coordinator_addr, "Connecting to coordinator");
 
     let mut client = AgentServiceClient::connect(coordinator_addr.to_string()).await?;
@@ -31,34 +36,33 @@ pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) ->
     };
     tx.send(hello).await?;
 
-    // Start heartbeat task
+    // Start heartbeat task (with a cancel handle so we can stop it during shutdown)
+    let heartbeat_cancel = tokio_util::sync::CancellationToken::new();
     let heartbeat_tx = tx.clone();
     let heartbeat_executor = executor.clone();
+    let heartbeat_token = heartbeat_cancel.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = heartbeat_token.cancelled() => break,
+            }
 
-            // Include server status in heartbeat
             let server_info = {
                 let mut ex = heartbeat_executor.lock().await;
-                if ex.is_running() {
-                    Some(ServerInfo {
-                        status: McServerStatus::Running.into(),
-                        player_count: None,
-                        max_players: None,
-                        pid: None,
-                        port: None,
-                    })
+                let status = if ex.is_running() {
+                    McServerStatus::Running
                 } else {
-                    Some(ServerInfo {
-                        status: McServerStatus::Stopped.into(),
-                        player_count: None,
-                        max_players: None,
-                        pid: None,
-                        port: None,
-                    })
-                }
+                    McServerStatus::Stopped
+                };
+                Some(ServerInfo {
+                    status: status.into(),
+                    player_count: None,
+                    max_players: None,
+                    pid: None,
+                    port: None,
+                })
             };
 
             let hb = AgentMessage {
@@ -82,10 +86,36 @@ pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) ->
 
     info!("Connected to coordinator, processing commands");
 
+    // Main loop: process commands OR handle shutdown signal
+    tokio::select! {
+        _ = process_commands(&mut inbound, &executor, &tx) => {
+            warn!("Connection to coordinator lost");
+        }
+        _ = shutdown_rx => {
+            info!("Shutdown signal received, starting graceful shutdown...");
+            heartbeat_cancel.cancel();
+            graceful_shutdown(
+                &mut inbound,
+                &executor,
+                &tx,
+                config.general.shutdown_timeout_secs,
+            ).await;
+        }
+    }
+
+    Ok(())
+}
+
+/// Normal command processing loop — returns when the inbound stream ends.
+async fn process_commands(
+    inbound: &mut Streaming<CoordinatorMessage>,
+    executor: &Arc<Mutex<Executor>>,
+    tx: &mpsc::Sender<AgentMessage>,
+) {
     while let Some(msg) = inbound.next().await {
         match msg {
             Ok(cmd) => {
-                handle_command(cmd, &executor, &tx).await;
+                handle_command(cmd, executor, tx).await;
             }
             Err(e) => {
                 warn!(error = %e, "Error receiving from coordinator");
@@ -93,9 +123,116 @@ pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) ->
             }
         }
     }
+}
 
-    warn!("Connection to coordinator lost");
-    Ok(())
+/// Graceful shutdown: stop MC server, notify coordinator, wait for sync ack.
+async fn graceful_shutdown(
+    inbound: &mut Streaming<CoordinatorMessage>,
+    executor: &Arc<Mutex<Executor>>,
+    tx: &mpsc::Sender<AgentMessage>,
+    timeout_secs: u64,
+) {
+    let deadline = Duration::from_secs(timeout_secs);
+    let started = tokio::time::Instant::now();
+
+    // 1. Notify coordinator we're shutting down
+    let remaining_ms = deadline.as_millis() as u64;
+    let shutting_down = AgentMessage {
+        payload: Some(agent_message::Payload::ShuttingDown(ShuttingDown {
+            reason: "OS shutdown signal".to_string(),
+            time_remaining_ms: remaining_ms,
+        })),
+    };
+    let _ = tx.send(shutting_down).await;
+    info!(time_budget_secs = timeout_secs, "Sent ShuttingDown to coordinator");
+
+    // 2. Stop MC server if running (save + graceful stop)
+    let server_was_running;
+    {
+        let mut ex = executor.lock().await;
+        server_was_running = ex.is_running();
+        if server_was_running {
+            let stop_budget_ms = deadline
+                .saturating_sub(started.elapsed())
+                .as_millis() as u64;
+            // Reserve 5s for sync wait after stop
+            let stop_timeout = stop_budget_ms.saturating_sub(5000).max(5000);
+
+            info!(timeout_ms = stop_timeout, "Stopping MC server (save + stop)...");
+            match ex.stop_server(true, stop_timeout).await {
+                Ok(result) => {
+                    info!(
+                        exit_code = result.exit_code,
+                        graceful = result.was_graceful,
+                        "MC server stopped"
+                    );
+
+                    // 3. Tell coordinator the server is stopped
+                    let stopped = AgentMessage {
+                        payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
+                            exit_code: result.exit_code,
+                            was_graceful: result.was_graceful,
+                        })),
+                    };
+                    let _ = tx.send(stopped).await;
+                }
+                Err(e) => {
+                    error!(error = %e, "Failed to stop MC server during shutdown");
+                    let stopped = AgentMessage {
+                        payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
+                            exit_code: -1,
+                            was_graceful: false,
+                        })),
+                    };
+                    let _ = tx.send(stopped).await;
+                }
+            }
+        } else {
+            info!("MC server not running, nothing to stop");
+        }
+    }
+
+    // 4. Wait for ShutdownAck from coordinator (coordinator syncs data then acks)
+    let remaining = deadline.saturating_sub(started.elapsed());
+    if !remaining.is_zero() {
+        info!(
+            remaining_secs = remaining.as_secs(),
+            "Waiting for coordinator ShutdownAck..."
+        );
+        let ack_timeout = tokio::time::sleep(remaining);
+        tokio::pin!(ack_timeout);
+
+        loop {
+            tokio::select! {
+                msg = inbound.next() => {
+                    match msg {
+                        Some(Ok(cmd)) => {
+                            if matches!(
+                                cmd.payload,
+                                Some(coordinator_message::Payload::ShutdownAck(_))
+                            ) {
+                                info!("Received ShutdownAck from coordinator — sync complete");
+                                break;
+                            }
+                            // Ignore other commands during shutdown
+                        }
+                        _ => {
+                            info!("Coordinator stream ended during shutdown");
+                            break;
+                        }
+                    }
+                }
+                _ = &mut ack_timeout => {
+                    warn!("Timed out waiting for ShutdownAck from coordinator");
+                    break;
+                }
+            }
+        }
+    } else {
+        warn!("No time remaining for ShutdownAck — exiting immediately");
+    }
+
+    info!("Graceful shutdown sequence complete");
 }
 
 async fn handle_command(
@@ -122,7 +259,6 @@ async fn handle_command(
                     }
                     Err(e) => {
                         error!(error = %e, "Failed to start server");
-                        // Report as stopped with error
                         let msg = AgentMessage {
                             payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
                                 exit_code: -1,
@@ -246,6 +382,9 @@ async fn handle_command(
             if let Err(e) = ex.send_command(&cmd.command).await {
                 warn!(error = %e, "Failed to send console command to MC server");
             }
+        }
+        Some(coordinator_message::Payload::ShutdownAck(_)) => {
+            // Handled in graceful_shutdown loop, ignore here during normal operation
         }
         None => {}
     }

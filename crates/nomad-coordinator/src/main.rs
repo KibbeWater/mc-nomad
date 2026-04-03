@@ -175,6 +175,10 @@ async fn heartbeat_monitor(
             if !s.agent_connected {
                 continue;
             }
+            if s.agent_shutting_down {
+                // Agent is in graceful shutdown — don't treat stale heartbeats as failure
+                continue;
+            }
             if s.system_state != nomad_core::state::SystemState::PcActive {
                 continue;
             }
@@ -191,7 +195,7 @@ async fn heartbeat_monitor(
                 s.agent_connected = false;
                 s.agent_tx = None;
             }
-            orchestrator::migrate_to_homelab(&state, &registry, false).await;
+            orchestrator::migrate_to_homelab(&state, &registry, false, false).await;
         }
     }
 }

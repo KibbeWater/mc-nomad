@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, RwLock};
@@ -59,26 +59,35 @@ impl AgentService for AgentServiceImpl {
             }
 
             // Agent disconnected
-            let current_state = {
+            let (current_state, was_graceful_shutdown, sync_done) = {
                 let mut s = state.write().await;
+                let graceful = s.agent_shutting_down;
+                let sync_done = s.shutdown_sync_completed;
                 s.agent_connected = false;
                 s.agent_tx = None;
+                s.agent_shutting_down = false;
+                s.shutdown_sync_completed = false;
                 let hostname = s.agent_hostname.clone().unwrap_or_default();
-                info!(%hostname, "Agent disconnected");
+                info!(%hostname, graceful, sync_done, "Agent disconnected");
                 registry
                     .read()
                     .await
                     .dispatch(&HookPoint::AgentDisconnected {
                         hostname,
-                        graceful: true,
+                        graceful,
                     })
                     .await;
-                s.system_state
+                (s.system_state, graceful, sync_done)
             };
 
             match current_state {
                 SystemState::PcActive => {
-                    orchestrator::migrate_to_homelab(&state, &registry, true).await;
+                    orchestrator::migrate_to_homelab(
+                        &state,
+                        &registry,
+                        was_graceful_shutdown,
+                        sync_done,
+                    ).await;
                 }
                 SystemState::MigratingToPc => {
                     orchestrator::abort_migration_to_pc(&state, &registry).await;
@@ -165,16 +174,84 @@ async fn handle_agent_message(
             }
         }
         Some(agent_message::Payload::ShuttingDown(shutdown)) => {
-            warn!(reason = %shutdown.reason, time_remaining_ms = shutdown.time_remaining_ms, "Agent shutting down");
-            let s = state.read().await;
-            if s.system_state == SystemState::PcActive {
-                let cmd = CoordinatorMessage {
-                    payload: Some(coordinator_message::Payload::StopServer(StopServer {
-                        timeout_ms: shutdown.time_remaining_ms.saturating_sub(2000),
-                        save_first: true,
-                    })),
-                };
-                let _ = s.send_to_agent(cmd).await;
+            let time_remaining_ms = shutdown.time_remaining_ms;
+            warn!(reason = %shutdown.reason, time_remaining_ms, "Agent shutting down gracefully");
+            {
+                let mut s = state.write().await;
+                s.agent_shutting_down = true;
+                s.record_event("agent_shutting_down", &format!("reason={}", shutdown.reason));
+            }
+
+            // Spawn a task that waits for ServerStopped, then syncs, then acks.
+            // The agent drives its own MC stop, so we just wait for confirmation.
+            if state.read().await.system_state == SystemState::PcActive {
+                let state = state.clone();
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    // Wait for the agent to report ServerStopped
+                    let (tx, rx) = tokio::sync::oneshot::channel::<ServerStopped>();
+                    state.write().await.pending_server_stopped = Some(tx);
+
+                    let wait_timeout = Duration::from_millis(
+                        time_remaining_ms.saturating_sub(3000).max(5000),
+                    );
+                    match tokio::time::timeout(wait_timeout, rx).await {
+                        Ok(Ok(stopped)) => {
+                            info!(
+                                exit_code = stopped.exit_code,
+                                graceful = stopped.was_graceful,
+                                "Agent confirmed server stopped — starting sync"
+                            );
+                        }
+                        Ok(Err(_)) => {
+                            warn!("ServerStopped channel dropped — syncing anyway");
+                        }
+                        Err(_) => {
+                            warn!("Timed out waiting for ServerStopped — syncing anyway");
+                        }
+                    }
+
+                    // Rsync PC → homelab while the PC is still alive
+                    let config = state.read().await.config.clone();
+                    let rsync_runner = orchestrator::build_rsync_runner(&config);
+                    let source = orchestrator::remote_rsync_path(&config);
+                    let dest = orchestrator::local_rsync_path(&config);
+                    info!(%source, %dest, "Shutdown sync: PC → homelab");
+
+                    let sync_ok = match rsync_runner.sync(&source, &dest, true).await {
+                        Ok(result) => {
+                            info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Shutdown sync complete");
+                            let mut s = state.write().await;
+                            s.last_successful_sync = Some(chrono::Utc::now());
+                            s.sync_failure_reason = None;
+                            s.shutdown_sync_completed = true;
+                            drop(s);
+                            registry.read().await.dispatch(
+                                &nomad_core::events::HookPoint::PostSync {
+                                    bytes_transferred: result.bytes_transferred,
+                                    duration_ms: result.duration_ms,
+                                },
+                            ).await;
+                            true
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Shutdown sync failed");
+                            state.write().await.sync_failure_reason = Some(e.to_string());
+                            false
+                        }
+                    };
+
+                    // Ack to agent so it can exit
+                    let s = state.read().await;
+                    let ack = CoordinatorMessage {
+                        payload: Some(coordinator_message::Payload::ShutdownAck(ShutdownAck {
+                            sync_complete: sync_ok,
+                        })),
+                    };
+                    if let Err(e) = s.send_to_agent(ack).await {
+                        warn!(error = %e, "Failed to send ShutdownAck (agent may have already disconnected)");
+                    }
+                });
             }
         }
         Some(agent_message::Payload::LinkSpeedReport(report)) => {
@@ -256,7 +333,7 @@ impl ControlService for ControlServiceImpl {
                 let state = self.state.clone();
                 let registry = self.registry.clone();
                 tokio::spawn(async move {
-                    orchestrator::migrate_to_homelab(&state, &registry, true).await;
+                    orchestrator::migrate_to_homelab(&state, &registry, true, false).await;
                 });
                 Ok(Response::new(ForceMigrateResponse {
                     accepted: true,

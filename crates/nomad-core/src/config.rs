@@ -131,6 +131,9 @@ pub struct AgentNodeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentGeneralConfig {
     pub coordinator_address: String,
+    /// Total time budget (seconds) for graceful shutdown: save, stop, wait for sync.
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,4 +162,7 @@ fn default_save_timeout() -> u64 {
 }
 fn default_rsync_binary() -> String {
     "rsync".into()
+}
+fn default_shutdown_timeout() -> u64 {
+    30
 }
