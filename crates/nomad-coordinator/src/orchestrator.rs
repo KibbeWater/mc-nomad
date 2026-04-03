@@ -198,8 +198,7 @@ pub async fn ensure_homelab_running(
     }
 
     // Wait for SLP readiness
-    let mc_port = config.minecraft.rcon_port.saturating_sub(10); // convention: server port = rcon_port - 10
-    // Actually use a fixed port from server.properties; for now use 25566 as the homelab port
+    // TODO: make homelab MC port configurable instead of hardcoded
     let mc_addr = SocketAddr::from(([127, 0, 0, 1], 25566));
     let mut ready = false;
     for _ in 0..120 {
@@ -271,10 +270,9 @@ pub async fn migrate_to_pc(
     }
 
     // 5. Rsync homelab → PC
-    let agent_hostname = state.read().await.agent_hostname.clone().unwrap_or_default();
     let rsync_runner = build_rsync_runner(&config);
-    let source = format!("{}/", config.minecraft.server_dir.display());
-    let destination = format!("{agent_hostname}:{}", config.minecraft.server_dir.display());
+    let source = local_rsync_path(&config);
+    let destination = remote_rsync_path(&config);
     info!(%source, %destination, "Starting rsync homelab → PC");
     match rsync_runner.sync(&source, &destination, true).await {
         Ok(result) => {
@@ -394,14 +392,13 @@ pub async fn migrate_to_homelab(
     let _ = set_velocity_status(&config, ProxyStatus::Migrating).await;
 
     // 2. Rsync PC → homelab (best effort)
-    let agent_hostname = state.read().await.agent_hostname.clone().unwrap_or_default();
     let mut sync_failed = false;
     let mut sync_error: Option<String> = None;
 
-    if !agent_hostname.is_empty() {
+    {
         let rsync_runner = build_rsync_runner(&config);
-        let source = format!("{agent_hostname}:{}/", config.minecraft.server_dir.display());
-        let destination = format!("{}/", config.minecraft.server_dir.display());
+        let source = remote_rsync_path(&config);
+        let destination = local_rsync_path(&config);
         info!(%source, %destination, "Attempting rsync PC → homelab");
         match rsync_runner.sync(&source, &destination, true).await {
             Ok(result) => {
@@ -416,14 +413,12 @@ pub async fn migrate_to_homelab(
                 }).await;
             }
             Err(e) => {
-                warn!(error = %e, "Rsync from PC failed — will start homelab with last known data");
+                warn!(error = %e, "Rsync from PC failed");
                 sync_failed = true;
                 sync_error = Some(e.to_string());
                 state.write().await.sync_failure_reason = Some(e.to_string());
             }
         }
-    } else {
-        warn!("No agent hostname known, skipping rsync");
     }
 
     // 3. Transition and recover based on sync result
@@ -517,6 +512,28 @@ pub fn build_rsync_runner(config: &CoordinatorConfig) -> RsyncRunner {
     runner.max_retries = config.sync.max_retries;
     runner.exclude = config.sync.exclude.clone();
     runner
+}
+
+/// Local (homelab/coordinator) rsync path, with trailing slash and normalized separators.
+pub fn local_rsync_path(config: &CoordinatorConfig) -> String {
+    normalize_rsync_path(&format!("{}/", config.minecraft.server_dir.display()))
+}
+
+/// Remote (agent/PC) rsync path. If `remote_host` is empty, returns a bare local path
+/// (no SSH — for same-machine testing). Otherwise returns `host:path`.
+pub fn remote_rsync_path(config: &CoordinatorConfig) -> String {
+    let dir = normalize_rsync_path(&format!("{}/", config.sync.remote_server_dir.display()));
+    if config.sync.remote_host.is_empty() {
+        dir
+    } else {
+        format!("{}:{dir}", config.sync.remote_host)
+    }
+}
+
+/// Replace Windows backslashes with forward slashes so Cygwin rsync doesn't
+/// interpret them as remote paths.
+fn normalize_rsync_path(path: &str) -> String {
+    path.replace('\\', "/")
 }
 
 async fn set_velocity_status(config: &CoordinatorConfig, status: ProxyStatus) -> Result<()> {

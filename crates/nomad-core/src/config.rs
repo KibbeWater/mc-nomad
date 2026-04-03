@@ -53,6 +53,14 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
     pub rsync_binary: String,
+    /// Path to the MC server directory on the remote (agent) machine.
+    /// Must be set so rsync knows where to copy world data to/from.
+    pub remote_server_dir: PathBuf,
+    /// SSH host for rsync (IP, hostname, or user@host).
+    /// Leave empty for local same-machine testing (rsync will copy between
+    /// local directories without SSH).
+    #[serde(default)]
+    pub remote_host: String,
     #[serde(default)]
     pub ssh_key: Option<PathBuf>,
     #[serde(default = "default_periodic_sync_interval")]

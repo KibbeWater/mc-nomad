@@ -303,15 +303,14 @@ impl ControlService for ControlServiceImpl {
         }
 
         let config = s.config.clone();
-        let agent_hostname = s.agent_hostname.clone().unwrap_or_default();
         drop(s);
 
         let state = self.state.clone();
         let registry = self.registry.clone();
         tokio::spawn(async move {
             let runner = orchestrator::build_rsync_runner(&config);
-            let source = format!("{agent_hostname}:{}/", config.minecraft.server_dir.display());
-            let dest = format!("{}/", config.minecraft.server_dir.display());
+            let source = orchestrator::remote_rsync_path(&config);
+            let dest = orchestrator::local_rsync_path(&config);
             match runner.sync(&source, &dest, true).await {
                 Ok(r) => {
                     info!(bytes = r.bytes_transferred, "Manual sync complete");

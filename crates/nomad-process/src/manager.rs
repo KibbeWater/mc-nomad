@@ -4,7 +4,7 @@ use std::process::Stdio;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tracing::{info, instrument, warn};
+use tracing::{info, warn};
 
 use crate::platform;
 
@@ -46,7 +46,6 @@ impl McProcessManager {
     /// stdout and stderr are piped and forwarded to tracing with target `"mc_server"`,
     /// so MC output is clearly distinguishable from nomad's own log lines.
     /// stdin is piped so commands can be sent via [`send_command`].
-    #[instrument(skip(self), fields(dir = %self.server_dir.display()))]
     pub async fn start(&mut self) -> Result<u32, ProcessError> {
         if let Some(ref child) = self.child {
             if let Some(pid) = child.id() {
@@ -99,7 +98,6 @@ impl McProcessManager {
     }
 
     /// Attempt graceful shutdown, then force kill after timeout.
-    #[instrument(skip(self))]
     pub async fn stop(&mut self, timeout: std::time::Duration) -> Result<i32, ProcessError> {
         let child = self.child.as_mut().ok_or(ProcessError::NotRunning)?;
         let pid = child.id().unwrap_or(0);

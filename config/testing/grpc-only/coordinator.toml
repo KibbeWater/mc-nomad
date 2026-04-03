@@ -24,6 +24,8 @@ heartbeat_timeout_secs = 30
 
 [sync]
 rsync_binary = "rsync"
+remote_server_dir = "/tmp/mc-nomad-test-pc"
+remote_host = ""
 periodic_sync_interval_secs = 9999
 max_retries = 1
 exclude = []

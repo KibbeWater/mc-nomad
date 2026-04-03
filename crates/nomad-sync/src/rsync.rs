@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use thiserror::Error;
 use tokio::process::Command;
-use tracing::{debug, info, instrument, warn};
+use tracing::{info, warn};
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -44,7 +45,6 @@ impl RsyncRunner {
     ///
     /// - `source`: local path like `/opt/minecraft/server/`
     /// - `destination`: remote path like `user@host:/opt/minecraft/server/` or local path
-    #[instrument(skip(self))]
     pub async fn sync(
         &self,
         source: &str,
@@ -56,7 +56,7 @@ impl RsyncRunner {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            info!(attempt, source, destination, "Starting rsync");
+            info!("rsync [{attempt}/{}]: {source} → {destination}", self.max_retries);
 
             let mut cmd = Command::new(&self.rsync_binary);
             cmd.arg("-avz").arg("--stats");
@@ -82,7 +82,7 @@ impl RsyncRunner {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let bytes = parse_bytes_transferred(&stdout);
                 let duration_ms = start.elapsed().as_millis() as u64;
-                info!(bytes, duration_ms, "rsync completed successfully");
+                info!("rsync complete: {bytes} bytes in {duration_ms}ms");
                 return Ok(SyncResult {
                     bytes_transferred: bytes,
                     duration_ms,
@@ -90,7 +90,8 @@ impl RsyncRunner {
             }
 
             let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!(attempt, %stderr, status = ?output.status, "rsync attempt failed");
+            let first_line = stderr.lines().next().unwrap_or("unknown error");
+            warn!("rsync failed (attempt {attempt}/{}): {first_line}", self.max_retries);
 
             if attempt >= self.max_retries {
                 return Err(SyncError::MaxRetries(self.max_retries));

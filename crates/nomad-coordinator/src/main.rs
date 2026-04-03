@@ -23,6 +23,7 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .compact()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
@@ -205,23 +206,19 @@ async fn periodic_background_sync(
     loop {
         tokio::time::sleep(interval).await;
 
-        let (config, agent_hostname) = {
+        let config = {
             let s = state.read().await;
             if s.system_state != nomad_core::state::SystemState::PcActive || !s.agent_connected {
                 continue;
             }
-            (s.config.clone(), s.agent_hostname.clone().unwrap_or_default())
+            s.config.clone()
         };
-
-        if agent_hostname.is_empty() {
-            continue;
-        }
 
         info!("Starting periodic background sync (PC → homelab)");
 
         let runner = orchestrator::build_rsync_runner(&config);
-        let source = format!("{agent_hostname}:{}/", config.minecraft.server_dir.display());
-        let dest = format!("{}/", config.minecraft.server_dir.display());
+        let source = orchestrator::remote_rsync_path(&config);
+        let dest = orchestrator::local_rsync_path(&config);
 
         match runner.sync(&source, &dest, false).await {
             Ok(result) => {

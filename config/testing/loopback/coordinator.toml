@@ -33,6 +33,8 @@ heartbeat_timeout_secs = 15
 
 [sync]
 rsync_binary = "rsync"
+remote_server_dir = "test-env/pc-server"
+remote_host = ""                        # empty = local copy, no SSH
 periodic_sync_interval_secs = 120
 max_retries = 2
 exclude = ["*.log", "crash-reports/", "logs/"]
