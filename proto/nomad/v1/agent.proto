@@ -64,7 +64,12 @@ message CoordinatorMessage {
         RunSync run_sync = 3;
         Ping ping = 4;
         MeasureLinkSpeed measure_link_speed = 5;
+        ConsoleCommand console_command = 6;
     }
+}
+
+message ConsoleCommand {
+    string command = 1;
 }
 
 message StartServer {

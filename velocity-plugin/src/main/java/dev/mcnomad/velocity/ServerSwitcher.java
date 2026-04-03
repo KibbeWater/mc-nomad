@@ -52,7 +52,18 @@ public class ServerSwitcher {
 
     @Subscribe
     public void onPlayerChooseInitialServer(PlayerChooseInitialServerEvent event) {
-        if (status.get() == ProxyStatus.MIGRATING) {
+        ProxyStatus currentStatus = status.get();
+
+        if (currentStatus == ProxyStatus.UNSTABLE) {
+            event.getPlayer().disconnect(
+                Component.text("Server unavailable — please contact the server operator.")
+                    .color(NamedTextColor.RED)
+            );
+            logger.info("Rejected {} (UNSTABLE)", event.getPlayer().getUsername());
+            return;
+        }
+
+        if (currentStatus == ProxyStatus.MIGRATING) {
             event.getPlayer().sendMessage(
                 Component.text("Server is migrating, please wait...")
                     .color(NamedTextColor.YELLOW)
@@ -89,8 +100,13 @@ public class ServerSwitcher {
             }
         }
 
-        // If migrating, show a friendly message
-        if (status.get() == ProxyStatus.MIGRATING) {
+        ProxyStatus currentStatus = status.get();
+        if (currentStatus == ProxyStatus.UNSTABLE) {
+            event.setResult(KickedFromServerEvent.DisconnectPlayer.create(
+                Component.text("Server unavailable — please contact the server operator.")
+                    .color(NamedTextColor.RED)
+            ));
+        } else if (currentStatus == ProxyStatus.MIGRATING) {
             event.setResult(KickedFromServerEvent.Notify.create(
                 Component.text("Server is migrating. Please reconnect in a moment.")
                     .color(NamedTextColor.YELLOW)
@@ -101,6 +117,8 @@ public class ServerSwitcher {
     public enum ProxyStatus {
         ONLINE,
         MIGRATING,
-        OFFLINE
+        OFFLINE,
+        /** No backend running; all connections are rejected with an operator error. */
+        UNSTABLE
     }
 }

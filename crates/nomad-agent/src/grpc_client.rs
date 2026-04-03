@@ -240,6 +240,13 @@ async fn handle_command(
                 }
             });
         }
+        Some(coordinator_message::Payload::ConsoleCommand(cmd)) => {
+            info!(command = %cmd.command, "Received CONSOLE_COMMAND");
+            let mut ex = executor.lock().await;
+            if let Err(e) = ex.send_command(&cmd.command).await {
+                warn!(error = %e, "Failed to send console command to MC server");
+            }
+        }
         None => {}
     }
 }

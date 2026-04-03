@@ -42,6 +42,8 @@ pub enum ProxyStatus {
     Online,
     Migrating,
     Offline,
+    /// No server is running; players are rejected with an operator error.
+    Unstable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

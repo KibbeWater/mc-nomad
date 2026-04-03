@@ -41,22 +41,16 @@ impl AgentService for AgentServiceImpl {
         let state = self.state.clone();
         let registry = self.registry.clone();
 
-        // Channel for sending commands to the agent
         let (tx, rx) = mpsc::channel::<Result<CoordinatorMessage, Status>>(32);
-
-        // Store the tx in shared state so the orchestrator can send commands
         {
             let mut s = state.write().await;
             s.agent_tx = Some(tx);
         }
 
-        // Spawn a task to process incoming agent messages
         tokio::spawn(async move {
             while let Some(result) = inbound.next().await {
                 match result {
-                    Ok(msg) => {
-                        handle_agent_message(&state, &registry, &msg).await;
-                    }
+                    Ok(msg) => handle_agent_message(&state, &registry, &msg).await,
                     Err(e) => {
                         warn!(error = %e, "Error receiving from agent");
                         break;
@@ -71,7 +65,6 @@ impl AgentService for AgentServiceImpl {
                 s.agent_tx = None;
                 let hostname = s.agent_hostname.clone().unwrap_or_default();
                 info!(%hostname, "Agent disconnected");
-
                 registry
                     .read()
                     .await
@@ -80,13 +73,17 @@ impl AgentService for AgentServiceImpl {
                         graceful: true,
                     })
                     .await;
-
                 s.system_state
             };
 
-            // Trigger reverse migration if we were in PcActive
-            if current_state == SystemState::PcActive {
-                orchestrator::migrate_to_homelab(&state, &registry, true).await;
+            match current_state {
+                SystemState::PcActive => {
+                    orchestrator::migrate_to_homelab(&state, &registry, true).await;
+                }
+                SystemState::MigratingToPc => {
+                    orchestrator::abort_migration_to_pc(&state, &registry).await;
+                }
+                _ => {}
             }
         });
 
@@ -113,17 +110,11 @@ async fn handle_agent_message(
                 s.agent_connected = true;
                 s.agent_hostname = Some(hello.hostname.clone());
                 s.last_heartbeat = Some(Instant::now());
+                registry.read().await.dispatch(&HookPoint::AgentConnected {
+                    hostname: hello.hostname.clone(),
+                }).await;
 
-                registry
-                    .read()
-                    .await
-                    .dispatch(&HookPoint::AgentConnected {
-                        hostname: hello.hostname.clone(),
-                    })
-                    .await;
-
-                // Should we migrate?
-                s.system_state == SystemState::HomelabActive
+                matches!(s.system_state, SystemState::HomelabActive | SystemState::Unstable)
             };
 
             if should_migrate {
@@ -137,93 +128,46 @@ async fn handle_agent_message(
         Some(agent_message::Payload::Heartbeat(hb)) => {
             let mut s = state.write().await;
             s.last_heartbeat = Some(Instant::now());
-
             if let Some(ref info) = hb.server_info {
                 let player_count = info.player_count;
                 let hostname = s.agent_hostname.clone().unwrap_or_default();
                 drop(s);
-
-                registry
-                    .read()
-                    .await
-                    .dispatch(&HookPoint::AgentHeartbeat {
-                        hostname,
-                        player_count,
-                    })
-                    .await;
+                registry.read().await.dispatch(&HookPoint::AgentHeartbeat {
+                    hostname,
+                    player_count,
+                }).await;
             }
         }
         Some(agent_message::Payload::ServerReady(ready)) => {
             info!(port = ready.port, pid = ready.pid, "Agent reports server ready");
-
-            // Complete pending oneshot if the orchestrator is waiting
-            let pending = {
-                let mut s = state.write().await;
-                s.pending_server_ready.take()
-            };
-            if let Some(tx) = pending {
+            if let Some(tx) = state.write().await.pending_server_ready.take() {
                 let _ = tx.send(ready.clone());
             }
         }
         Some(agent_message::Payload::ServerStopped(stopped)) => {
-            info!(
-                exit_code = stopped.exit_code,
-                graceful = stopped.was_graceful,
-                "Agent reports server stopped"
-            );
-
-            let pending = {
-                let mut s = state.write().await;
-                s.pending_server_stopped.take()
-            };
-            if let Some(tx) = pending {
+            info!(exit_code = stopped.exit_code, graceful = stopped.was_graceful, "Agent reports server stopped");
+            if let Some(tx) = state.write().await.pending_server_stopped.take() {
                 let _ = tx.send(stopped.clone());
             }
-
             let hostname = state.read().await.agent_hostname.clone().unwrap_or_default();
-            registry
-                .read()
-                .await
-                .dispatch(&HookPoint::ServerStopped {
-                    node: hostname,
-                    exit_code: stopped.exit_code,
-                    graceful: stopped.was_graceful,
-                })
-                .await;
+            registry.read().await.dispatch(&HookPoint::ServerStopped {
+                node: hostname,
+                exit_code: stopped.exit_code,
+                graceful: stopped.was_graceful,
+            }).await;
         }
         Some(agent_message::Payload::SyncComplete(sync)) => {
             if let Some(ref result) = sync.result {
-                info!(
-                    bytes = result.bytes_transferred,
-                    duration_ms = result.duration_ms,
-                    success = result.success,
-                    "Sync complete"
-                );
+                info!(bytes = result.bytes_transferred, success = result.success, "Sync complete");
             }
-
-            let pending = {
-                let mut s = state.write().await;
-                s.pending_sync_complete.take()
-            };
-            if let Some(tx) = pending {
+            if let Some(tx) = state.write().await.pending_sync_complete.take() {
                 let _ = tx.send(sync.clone());
             }
         }
         Some(agent_message::Payload::ShuttingDown(shutdown)) => {
-            warn!(
-                reason = %shutdown.reason,
-                time_remaining_ms = shutdown.time_remaining_ms,
-                "Agent shutting down"
-            );
-
-            // Proactively send StopServer if agent is shutting down
-            let should_stop = {
-                let s = state.read().await;
-                s.system_state == SystemState::PcActive
-            };
-
-            if should_stop {
-                let s = state.read().await;
+            warn!(reason = %shutdown.reason, time_remaining_ms = shutdown.time_remaining_ms, "Agent shutting down");
+            let s = state.read().await;
+            if s.system_state == SystemState::PcActive {
                 let cmd = CoordinatorMessage {
                     payload: Some(coordinator_message::Payload::StopServer(StopServer {
                         timeout_ms: shutdown.time_remaining_ms.saturating_sub(2000),
@@ -235,20 +179,11 @@ async fn handle_agent_message(
         }
         Some(agent_message::Payload::LinkSpeedReport(report)) => {
             if let Some(ref result) = report.result {
-                info!(
-                    bandwidth = result.bandwidth_bytes_per_sec,
-                    latency_us = result.latency_us,
-                    "Link speed report"
-                );
-
-                registry
-                    .read()
-                    .await
-                    .dispatch(&HookPoint::LinkSpeedMeasured {
-                        bandwidth_bps: result.bandwidth_bytes_per_sec,
-                        latency_us: result.latency_us,
-                    })
-                    .await;
+                info!(bandwidth = result.bandwidth_bytes_per_sec, latency_us = result.latency_us, "Link speed report");
+                registry.read().await.dispatch(&HookPoint::LinkSpeedMeasured {
+                    bandwidth_bps: result.bandwidth_bytes_per_sec,
+                    latency_us: result.latency_us,
+                }).await;
             }
         }
         None => {}
@@ -262,6 +197,16 @@ pub struct ControlServiceImpl {
     registry: Arc<RwLock<PluginRegistry>>,
 }
 
+fn map_state(s: SystemState) -> nomad_proto::nomad::v1::SystemState {
+    match s {
+        SystemState::HomelabActive => nomad_proto::nomad::v1::SystemState::HomelabActive,
+        SystemState::MigratingToPc => nomad_proto::nomad::v1::SystemState::MigratingToPc,
+        SystemState::PcActive => nomad_proto::nomad::v1::SystemState::PcActive,
+        SystemState::MigratingToHomelab => nomad_proto::nomad::v1::SystemState::MigratingToHomelab,
+        SystemState::Unstable => nomad_proto::nomad::v1::SystemState::Unstable,
+    }
+}
+
 #[tonic::async_trait]
 impl ControlService for ControlServiceImpl {
     async fn get_status(
@@ -270,43 +215,30 @@ impl ControlService for ControlServiceImpl {
     ) -> Result<Response<GetStatusResponse>, Status> {
         let s = self.state.read().await;
 
-        let proto_state = match s.system_state {
-            SystemState::HomelabActive => nomad_proto::nomad::v1::SystemState::HomelabActive,
-            SystemState::MigratingToPc => nomad_proto::nomad::v1::SystemState::MigratingToPc,
-            SystemState::PcActive => nomad_proto::nomad::v1::SystemState::PcActive,
-            SystemState::MigratingToHomelab => {
-                nomad_proto::nomad::v1::SystemState::MigratingToHomelab
-            }
-            SystemState::Degraded => nomad_proto::nomad::v1::SystemState::Degraded,
-        };
-
-        // Run tool checks
         let rcon_addr = format!("127.0.0.1:{}", s.config.minecraft.rcon_port);
         let checks = nomad_core::preflight::coordinator_checks(
             &s.config.sync.rsync_binary,
             &s.config.proxy.velocity_command_addr,
             &rcon_addr,
         );
-
-        let tools: Vec<ToolCheck> = checks
-            .into_iter()
-            .map(|c| ToolCheck {
-                name: c.name,
-                available: c.available,
-                version: c.version,
-                path: c.path,
-                error: c.error,
-            })
-            .collect();
+        let tools: Vec<ToolCheck> = checks.into_iter().map(|c| ToolCheck {
+            name: c.name,
+            available: c.available,
+            version: c.version,
+            path: c.path,
+            error: c.error,
+        }).collect();
 
         Ok(Response::new(GetStatusResponse {
-            state: proto_state.into(),
+            state: map_state(s.system_state).into(),
             state_since: None,
             agent_connected: s.agent_connected,
             agent_hostname: s.agent_hostname.clone(),
             active_server: None,
             last_link_speed: None,
             tools,
+            last_sync_time: s.last_successful_sync.map(|t| t.to_rfc3339()),
+            sync_error: s.sync_failure_reason.clone(),
         }))
     }
 
@@ -331,9 +263,8 @@ impl ControlService for ControlServiceImpl {
                     message: "Migration to homelab initiated".into(),
                 }))
             }
-            MigrateTarget::Pc if current == SystemState::HomelabActive => {
-                let agent_connected = self.state.read().await.agent_connected;
-                if !agent_connected {
+            MigrateTarget::Pc if matches!(current, SystemState::HomelabActive | SystemState::Unstable) => {
+                if !self.state.read().await.agent_connected {
                     return Ok(Response::new(ForceMigrateResponse {
                         accepted: false,
                         message: "Cannot migrate to PC: no agent connected".into(),
@@ -363,29 +294,44 @@ impl ControlService for ControlServiceImpl {
         info!("Force sync requested");
 
         let s = self.state.read().await;
-        if s.system_state != SystemState::PcActive {
+        let current = s.system_state;
+        if !matches!(current, SystemState::PcActive | SystemState::Unstable) {
             return Ok(Response::new(ForceSyncResponse {
                 accepted: false,
-                message: "Sync only available in PC_ACTIVE state".into(),
+                message: format!("Sync only available in PC_ACTIVE or UNSTABLE state (current: {current})"),
             }));
         }
 
-        // Trigger a background sync: RCON save-all on PC, rsync PC→homelab
         let config = s.config.clone();
         let agent_hostname = s.agent_hostname.clone().unwrap_or_default();
         drop(s);
 
+        let state = self.state.clone();
+        let registry = self.registry.clone();
         tokio::spawn(async move {
-            // RCON save-all to PC's MC server (would need PC's RCON address)
-            // For now, rsync directly
             let runner = orchestrator::build_rsync_runner(&config);
-            let source = format!(
-                "{agent_hostname}:{}/",
-                config.minecraft.server_dir.display()
-            );
+            let source = format!("{agent_hostname}:{}/", config.minecraft.server_dir.display());
             let dest = format!("{}/", config.minecraft.server_dir.display());
             match runner.sync(&source, &dest, true).await {
-                Ok(r) => info!(bytes = r.bytes_transferred, "Manual sync complete"),
+                Ok(r) => {
+                    info!(bytes = r.bytes_transferred, "Manual sync complete");
+                    let mut s = state.write().await;
+                    s.last_successful_sync = Some(chrono::Utc::now());
+                    s.sync_failure_reason = None;
+                    let current = s.system_state;
+                    drop(s);
+
+                    // If Unstable, resolve it and start homelab MC
+                    if current == SystemState::Unstable {
+                        let reg = registry.read().await;
+                        let mut s = state.write().await;
+                        let _ = s.transition(&nomad_core::state::Trigger::SyncResolved, &reg).await;
+                        drop(s);
+                        drop(reg);
+                        orchestrator::ensure_homelab_running(&state, &registry).await;
+                        info!("Sync resolved — now HOMELAB_ACTIVE");
+                    }
+                }
                 Err(e) => warn!(error = %e, "Manual sync failed"),
             }
         });
@@ -402,28 +348,101 @@ impl ControlService for ControlServiceImpl {
     ) -> Result<Response<GetEventsResponse>, Status> {
         let limit = request.into_inner().limit as usize;
         let s = self.state.read().await;
-
-        let events: Vec<Event> = s
-            .events
-            .iter()
-            .rev()
+        let events: Vec<Event> = s.events.iter().rev()
             .take(if limit == 0 { 50 } else { limit })
             .cloned()
             .collect();
-
         Ok(Response::new(GetEventsResponse { events }))
     }
 
-    type WatchEventsStream =
-        Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send + 'static>>;
+    type WatchEventsStream = Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send + 'static>>;
 
     async fn watch_events(
         &self,
         _request: Request<GetEventsRequest>,
     ) -> Result<Response<Self::WatchEventsStream>, Status> {
         let (_tx, rx) = mpsc::channel::<Result<Event, Status>>(32);
-        // Event streaming will be connected to the event bus in a future iteration
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn send_console_command(
+        &self,
+        request: Request<SendConsoleCommandRequest>,
+    ) -> Result<Response<SendConsoleCommandResponse>, Status> {
+        let command = request.into_inner().command;
+        info!(command = %command, "Console command requested");
+
+        let (current, homelab_mc, agent_tx) = {
+            let s = self.state.read().await;
+            (s.system_state, s.homelab_mc.clone(), s.agent_tx.clone())
+        };
+
+        match current {
+            // Homelab MC is the active server — write directly to its stdin.
+            SystemState::HomelabActive
+            | SystemState::MigratingToPc
+            | SystemState::Unstable => {
+                let mut mc = homelab_mc.lock().await;
+                match mc.send_command(&command).await {
+                    Ok(()) => Ok(Response::new(SendConsoleCommandResponse {
+                        accepted: true,
+                        message: "Command sent to homelab MC".into(),
+                    })),
+                    Err(e) => Ok(Response::new(SendConsoleCommandResponse {
+                        accepted: false,
+                        message: format!("Failed: {e}"),
+                    })),
+                }
+            }
+            // PC MC is the active server — forward to the agent over the gRPC stream.
+            SystemState::PcActive | SystemState::MigratingToHomelab => match agent_tx {
+                Some(tx) => {
+                    let msg = Ok(CoordinatorMessage {
+                        payload: Some(coordinator_message::Payload::ConsoleCommand(
+                            ConsoleCommand { command },
+                        )),
+                    });
+                    if tx.send(msg).await.is_ok() {
+                        Ok(Response::new(SendConsoleCommandResponse {
+                            accepted: true,
+                            message: "Command forwarded to agent MC".into(),
+                        }))
+                    } else {
+                        Ok(Response::new(SendConsoleCommandResponse {
+                            accepted: false,
+                            message: "Agent channel closed".into(),
+                        }))
+                    }
+                }
+                None => Ok(Response::new(SendConsoleCommandResponse {
+                    accepted: false,
+                    message: "No agent connected".into(),
+                })),
+            },
+        }
+    }
+
+    async fn reset(
+        &self,
+        _request: Request<ResetRequest>,
+    ) -> Result<Response<ResetResponse>, Status> {
+        info!("Reset requested — recovering to HomelabActive");
+
+        let state = self.state.clone();
+        let registry = self.registry.clone();
+        tokio::spawn(async move {
+            orchestrator::ensure_homelab_running(&state, &registry).await;
+            let reg = registry.read().await;
+            let mut s = state.write().await;
+            s.sync_failure_reason = None;
+            let _ = s.transition(&nomad_core::state::Trigger::Reset, &reg).await;
+            info!("Reset complete: now HOMELAB_ACTIVE");
+        });
+
+        Ok(Response::new(ResetResponse {
+            accepted: true,
+            message: "Reset initiated — recovering to HomelabActive".into(),
+        }))
     }
 }
 
@@ -435,12 +454,10 @@ pub async fn run_agent_server(
     registry: Arc<RwLock<PluginRegistry>>,
 ) -> Result<()> {
     let svc = AgentServiceImpl { state, registry };
-
     tonic::transport::Server::builder()
         .add_service(AgentServiceServer::new(svc))
         .serve(addr)
         .await?;
-
     Ok(())
 }
 
@@ -450,11 +467,9 @@ pub async fn run_control_server(
     registry: Arc<RwLock<PluginRegistry>>,
 ) -> Result<()> {
     let svc = ControlServiceImpl { state, registry };
-
     tonic::transport::Server::builder()
         .add_service(ControlServiceServer::new(svc))
         .serve(addr)
         .await?;
-
     Ok(())
 }

@@ -16,6 +16,17 @@ message GetStatusResponse {
     ServerInfo active_server = 5;
     optional LinkSpeedResult last_link_speed = 6;
     repeated ToolCheck tools = 7;
+    optional string last_sync_time = 8;
+    optional string sync_error = 9;
+}
+
+// === Reset ===
+
+message ResetRequest {}
+
+message ResetResponse {
+    bool accepted = 1;
+    string message = 2;
 }
 
 // Health check for a tool/dependency required by the system.
@@ -53,6 +64,17 @@ message ForceSyncResponse {
     string message = 2;
 }
 
+// === Console ===
+
+message SendConsoleCommandRequest {
+    string command = 1;
+}
+
+message SendConsoleCommandResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
 // === Events ===
 
 message GetEventsRequest {
@@ -79,4 +101,6 @@ service ControlService {
     rpc ForceSync(ForceSyncRequest) returns (ForceSyncResponse);
     rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
     rpc WatchEvents(GetEventsRequest) returns (stream Event);
+    rpc Reset(ResetRequest) returns (ResetResponse);
+    rpc SendConsoleCommand(SendConsoleCommandRequest) returns (SendConsoleCommandResponse);
 }

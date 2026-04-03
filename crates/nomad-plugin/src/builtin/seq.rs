@@ -39,8 +39,8 @@ impl Plugin for SeqPlugin {
             .with_property("From", from.to_string())
             .with_property("To", to.to_string()),
 
-            HookPoint::Degraded { reason } => ClevEvent::new(
-                "System entered DEGRADED state: {Reason}",
+            HookPoint::Unstable { reason } => ClevEvent::new(
+                "System UNSTABLE — data may be stale: {Reason}",
                 "Error",
             )
             .with_property("Reason", reason.clone()),

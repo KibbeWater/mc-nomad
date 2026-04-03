@@ -25,13 +25,18 @@ enum Commands {
         /// Target: "homelab" or "pc"
         target: String,
     },
-    /// Force a sync operation
+    /// Force a sync operation (resolves Unstable state)
     Sync,
     /// Show recent events
     Events {
         /// Number of events to show
         #[arg(short, long, default_value = "20")]
         limit: u32,
+    },
+    /// Send a command to the active Minecraft server's console
+    Console {
+        /// Command to send (e.g. "say Hello world", "list", "stop")
+        command: String,
     },
     /// Check local tool availability (no coordinator needed)
     Check {
@@ -42,18 +47,17 @@ enum Commands {
         #[arg(long)]
         coordinator: Option<String>,
     },
+    /// Force reset to HomelabActive (starts homelab MC, clears errors)
+    Reset,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    match cli.command {
-        Commands::Check { rsync, coordinator } => {
-            run_local_checks(&rsync, coordinator.as_deref());
-            return Ok(());
-        }
-        _ => {}
+    if let Commands::Check { rsync, coordinator } = &cli.command {
+        run_local_checks(rsync, coordinator.as_deref());
+        return Ok(());
     }
 
     let mut client = ControlServiceClient::connect(cli.addr).await?;
@@ -73,6 +77,15 @@ async fn main() -> Result<()> {
             println!("Agent connected: {}", resp.agent_connected);
             if let Some(hostname) = resp.agent_hostname {
                 println!("Agent hostname:  {hostname}");
+            }
+
+            if let Some(ref sync_time) = resp.last_sync_time {
+                println!("Last sync:       {sync_time}");
+            } else {
+                println!("Last sync:       never");
+            }
+            if let Some(ref sync_error) = resp.sync_error {
+                println!("Sync error:      {sync_error}");
             }
 
             if !resp.tools.is_empty() {
@@ -98,38 +111,18 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             };
-
             let resp = client
-                .force_migrate(Request::new(ForceMigrateRequest {
-                    target: target_enum.into(),
-                }))
+                .force_migrate(Request::new(ForceMigrateRequest { target: target_enum.into() }))
                 .await?
                 .into_inner();
-
-            println!(
-                "{}: {}",
-                if resp.accepted { "Accepted" } else { "Rejected" },
-                resp.message
-            );
+            println!("{}: {}", if resp.accepted { "Accepted" } else { "Rejected" }, resp.message);
         }
         Commands::Sync => {
-            let resp = client
-                .force_sync(Request::new(ForceSyncRequest {}))
-                .await?
-                .into_inner();
-
-            println!(
-                "{}: {}",
-                if resp.accepted { "Accepted" } else { "Rejected" },
-                resp.message
-            );
+            let resp = client.force_sync(Request::new(ForceSyncRequest {})).await?.into_inner();
+            println!("{}: {}", if resp.accepted { "Accepted" } else { "Rejected" }, resp.message);
         }
         Commands::Events { limit } => {
-            let resp = client
-                .get_events(Request::new(GetEventsRequest { limit }))
-                .await?
-                .into_inner();
-
+            let resp = client.get_events(Request::new(GetEventsRequest { limit })).await?.into_inner();
             if resp.events.is_empty() {
                 println!("No events.");
             } else {
@@ -137,6 +130,17 @@ async fn main() -> Result<()> {
                     println!("[{}] {}: {}", event.event_type, event.id, event.message);
                 }
             }
+        }
+        Commands::Console { command } => {
+            let resp = client
+                .send_console_command(Request::new(SendConsoleCommandRequest { command }))
+                .await?
+                .into_inner();
+            println!("{}: {}", if resp.accepted { "Sent" } else { "Failed" }, resp.message);
+        }
+        Commands::Reset => {
+            let resp = client.reset(Request::new(ResetRequest {})).await?.into_inner();
+            println!("{}: {}", if resp.accepted { "Accepted" } else { "Rejected" }, resp.message);
         }
         Commands::Check { .. } => unreachable!(),
     }
@@ -163,22 +167,13 @@ fn run_local_checks(rsync_binary: &str, coordinator_addr: Option<&str>) {
     let mut all_ok = true;
     for tool in &checks {
         let icon = if tool.available { "+" } else { "!" };
-        if !tool.available {
-            all_ok = false;
-        }
-
+        if !tool.available { all_ok = false; }
         let detail = if tool.available {
             tool.version.as_deref().unwrap_or("ok")
         } else {
             tool.error.as_deref().unwrap_or("unavailable")
         };
-
-        let path_info = tool
-            .path
-            .as_ref()
-            .map(|p| format!(" ({p})"))
-            .unwrap_or_default();
-
+        let path_info = tool.path.as_ref().map(|p| format!(" ({p})")).unwrap_or_default();
         println!("  [{icon}] {:<20} {detail}{path_info}", tool.name);
     }
 

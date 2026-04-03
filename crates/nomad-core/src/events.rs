@@ -39,8 +39,11 @@ pub enum HookPoint {
         hostname: String,
         player_count: Option<u32>,
     },
-    Degraded {
+    Unstable {
         reason: String,
+    },
+    RecoveryStarted {
+        from: SystemState,
     },
     LinkSpeedMeasured {
         bandwidth_bps: u64,
@@ -60,7 +63,8 @@ impl HookPoint {
             Self::AgentConnected { .. } => "agent_connected",
             Self::AgentDisconnected { .. } => "agent_disconnected",
             Self::AgentHeartbeat { .. } => "agent_heartbeat",
-            Self::Degraded { .. } => "degraded",
+            Self::Unstable { .. } => "unstable",
+            Self::RecoveryStarted { .. } => "recovery_started",
             Self::LinkSpeedMeasured { .. } => "link_speed_measured",
         }
     }

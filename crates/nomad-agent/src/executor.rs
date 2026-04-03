@@ -168,4 +168,12 @@ impl Executor {
     pub fn is_running(&mut self) -> bool {
         self.process_manager.is_running()
     }
+
+    /// Send a command line to the running MC server's stdin.
+    pub async fn send_command(&mut self, command: &str) -> Result<()> {
+        self.process_manager
+            .send_command(command)
+            .await
+            .map_err(|e| anyhow::anyhow!("send_command failed: {e}"))
+    }
 }

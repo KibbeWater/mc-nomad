@@ -5,7 +5,7 @@ cd "${NOMAD_SERVER_DIR:-$(dirname "$0")}"
 
 JAR="server.jar"
 PROJECT="paper"
-MC_VERSION="${MC_VERSION:-1.21.4}"
+MC_VERSION="${MC_VERSION:-1.21.11}"
 MEMORY="${MEMORY:-1G}"
 
 if [ ! -f "$JAR" ]; then

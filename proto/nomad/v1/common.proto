@@ -9,7 +9,7 @@ enum SystemState {
     MIGRATING_TO_PC = 2;
     PC_ACTIVE = 3;
     MIGRATING_TO_HOMELAB = 4;
-    DEGRADED = 5;
+    UNSTABLE = 5;
 }
 
 enum McServerStatus {

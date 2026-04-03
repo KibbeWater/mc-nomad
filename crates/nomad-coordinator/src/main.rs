@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
 mod grpc_server;
@@ -36,25 +36,83 @@ async fn main() -> Result<()> {
 
     info!("Starting mc-nomad coordinator");
 
-    // Load persisted state or default
-    let state = state_persist::load_state(&config.general.state_file).await;
+    // Load persisted state (with recovery from stale migration states)
+    let (state, last_sync) = state_persist::load_state(&config.general.state_file).await;
     info!(%state, "Loaded state");
 
-    let shared_state = Arc::new(RwLock::new(
-        orchestrator::CoordinatorState::new(state, config.clone()),
+    // Create persistent homelab MC process manager
+    let homelab_mc = Arc::new(Mutex::new(
+        nomad_process::manager::McProcessManager::new(
+            config.minecraft.server_dir.clone(),
+            config.minecraft.start_command.clone(),
+        ),
     ));
+
+    let shared_state = Arc::new(RwLock::new(orchestrator::CoordinatorState::new(
+        state,
+        config.clone(),
+        homelab_mc,
+    )));
+
+    // Restore sync tracking
+    if let Some(sync_time) = last_sync {
+        shared_state.write().await.last_successful_sync = Some(sync_time);
+    }
 
     // Initialize plugin registry
     let registry = Arc::new(RwLock::new(nomad_plugin::registry::PluginRegistry::new()));
 
-    // Check Velocity health on startup
+    // Check Velocity health
+    if let Ok(addr) = config.proxy.velocity_command_addr.parse::<SocketAddr>() {
+        let client = nomad_proxy::VelocityClient::new(addr);
+        match client.get_status().await {
+            Ok(_) => info!("Velocity plugin is reachable"),
+            Err(e) => warn!(error = %e, "Velocity plugin not reachable"),
+        }
+    }
+
+    // Startup recovery: ensure homelab MC is running for appropriate states
     {
-        let addr_str = &config.proxy.velocity_command_addr;
-        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-            let client = nomad_proxy::VelocityClient::new(addr);
-            match client.get_status().await {
-                Ok(_) => info!("Velocity plugin is reachable"),
-                Err(e) => warn!(error = %e, "Velocity plugin is not reachable — player routing may not work"),
+        let current = shared_state.read().await.system_state;
+        match current {
+            nomad_core::state::SystemState::HomelabActive => {
+                info!("Startup: ensuring homelab MC is running");
+                orchestrator::ensure_homelab_running(&shared_state, &registry).await;
+            }
+            nomad_core::state::SystemState::Unstable => {
+                info!("Startup: Unstable — stopping any MC, rejecting player connections");
+                let (config, homelab_mc) = {
+                    let s = shared_state.read().await;
+                    (s.config.clone(), s.homelab_mc.clone())
+                };
+                orchestrator::enter_unstable_pub(&config, &homelab_mc).await;
+            }
+            nomad_core::state::SystemState::PcActive => {
+                info!("Startup: PcActive — waiting for agent to reconnect");
+                // If agent doesn't reconnect within timeout, recover to homelab
+                let recovery_state = shared_state.clone();
+                let recovery_registry = registry.clone();
+                let timeout = config.agent.heartbeat_timeout_secs;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(timeout)).await;
+                    let s = recovery_state.read().await;
+                    if !s.agent_connected && s.system_state == nomad_core::state::SystemState::PcActive {
+                        drop(s);
+                        warn!("Agent did not reconnect after restart — recovering to homelab");
+                        orchestrator::ensure_homelab_running(&recovery_state, &recovery_registry).await;
+                        let reg = recovery_registry.read().await;
+                        let mut s = recovery_state.write().await;
+                        let _ = s.transition(
+                            &nomad_core::state::Trigger::Reset,
+                            &reg,
+                        ).await;
+                    }
+                });
+            }
+            _ => {
+                // MigratingToPc / MigratingToHomelab already handled by load_state recovery
+                info!("Startup: ensuring homelab MC is running");
+                orchestrator::ensure_homelab_running(&shared_state, &registry).await;
             }
         }
     }
@@ -78,7 +136,6 @@ async fn main() -> Result<()> {
     // Start gRPC servers
     let agent_addr: SocketAddr = config.grpc.agent_listen.parse()?;
     let control_addr: SocketAddr = config.grpc.control_listen.parse()?;
-
     info!(%agent_addr, %control_addr, "Starting gRPC servers");
 
     let agent_state = shared_state.clone();
@@ -101,7 +158,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Background task that monitors agent heartbeats and triggers failover on timeout.
 async fn heartbeat_monitor(
     state: Arc<RwLock<orchestrator::CoordinatorState>>,
     registry: Arc<RwLock<nomad_plugin::registry::PluginRegistry>>,
@@ -121,7 +177,6 @@ async fn heartbeat_monitor(
             if s.system_state != nomad_core::state::SystemState::PcActive {
                 continue;
             }
-
             match s.last_heartbeat {
                 Some(last) if last.elapsed() > timeout => true,
                 _ => false,
@@ -130,21 +185,16 @@ async fn heartbeat_monitor(
 
         if should_failover {
             warn!("Agent heartbeat timeout — triggering failover to homelab");
-
-            // Mark agent as disconnected
             {
                 let mut s = state.write().await;
                 s.agent_connected = false;
                 s.agent_tx = None;
             }
-
             orchestrator::migrate_to_homelab(&state, &registry, false).await;
         }
     }
 }
 
-/// Background task that periodically syncs the PC's world data to the homelab
-/// while in PC_ACTIVE state. Minimizes data loss on ungraceful PC shutdown.
 async fn periodic_background_sync(
     state: Arc<RwLock<orchestrator::CoordinatorState>>,
     registry: Arc<RwLock<nomad_plugin::registry::PluginRegistry>>,
@@ -155,40 +205,28 @@ async fn periodic_background_sync(
     loop {
         tokio::time::sleep(interval).await;
 
-        let (should_sync, config, agent_hostname) = {
+        let (config, agent_hostname) = {
             let s = state.read().await;
             if s.system_state != nomad_core::state::SystemState::PcActive || !s.agent_connected {
                 continue;
             }
-            (
-                true,
-                s.config.clone(),
-                s.agent_hostname.clone().unwrap_or_default(),
-            )
+            (s.config.clone(), s.agent_hostname.clone().unwrap_or_default())
         };
 
-        if !should_sync || agent_hostname.is_empty() {
+        if agent_hostname.is_empty() {
             continue;
         }
 
         info!("Starting periodic background sync (PC → homelab)");
 
-        // Send save-all via RCON to the PC's MC server (through the agent's RCON)
-        // For background sync we do rsync while server is running (best-effort)
         let runner = orchestrator::build_rsync_runner(&config);
-        let source = format!(
-            "{agent_hostname}:{}/",
-            config.minecraft.server_dir.display()
-        );
+        let source = format!("{agent_hostname}:{}/", config.minecraft.server_dir.display());
         let dest = format!("{}/", config.minecraft.server_dir.display());
 
         match runner.sync(&source, &dest, false).await {
             Ok(result) => {
-                info!(
-                    bytes = result.bytes_transferred,
-                    duration_ms = result.duration_ms,
-                    "Periodic background sync complete"
-                );
+                info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Periodic sync complete");
+                state.write().await.last_successful_sync = Some(chrono::Utc::now());
                 registry.read().await.dispatch(
                     &nomad_core::events::HookPoint::PostSync {
                         bytes_transferred: result.bytes_transferred,

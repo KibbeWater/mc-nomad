@@ -7,7 +7,10 @@ pub enum SystemState {
     MigratingToPc,
     PcActive,
     MigratingToHomelab,
-    Degraded,
+    /// Homelab MC IS running, but world data may be stale (rsync failed).
+    /// Resolvable via re-sync, CLI reset, or agent reconnect.
+    #[serde(alias = "degraded")]
+    Unstable,
 }
 
 impl Default for SystemState {
@@ -22,20 +25,42 @@ pub enum Trigger {
     AgentDisconnected { graceful: bool },
     MigrationSucceeded,
     MigrationFailed { reason: String },
-    ManualOverride { target: SystemState },
+    /// rsync specifically failed — data integrity concern.
+    SyncFailed { reason: String },
+    /// Sync issue resolved (re-sync succeeded or CLI acknowledged).
+    SyncResolved,
+    /// Force recovery to HomelabActive from any state.
+    Reset,
 }
 
 impl SystemState {
     /// Returns the new state for a given trigger, or `None` if the transition is invalid.
     pub fn transition(&self, trigger: &Trigger) -> Option<SystemState> {
         match (self, trigger) {
+            // Normal flow
             (Self::HomelabActive, Trigger::AgentConnected) => Some(Self::MigratingToPc),
             (Self::MigratingToPc, Trigger::MigrationSucceeded) => Some(Self::PcActive),
-            (Self::MigratingToPc, Trigger::MigrationFailed { .. }) => Some(Self::Degraded),
             (Self::PcActive, Trigger::AgentDisconnected { .. }) => Some(Self::MigratingToHomelab),
             (Self::MigratingToHomelab, Trigger::MigrationSucceeded) => Some(Self::HomelabActive),
-            (Self::MigratingToHomelab, Trigger::MigrationFailed { .. }) => Some(Self::Degraded),
-            (Self::Degraded, Trigger::ManualOverride { target }) => Some(*target),
+
+            // Non-sync failures → HomelabActive (auto-recover)
+            (Self::MigratingToPc, Trigger::MigrationFailed { .. }) => Some(Self::HomelabActive),
+            (Self::MigratingToHomelab, Trigger::MigrationFailed { .. }) => Some(Self::HomelabActive),
+
+            // Sync failures → Unstable (server running but data may be stale)
+            (Self::MigratingToPc, Trigger::SyncFailed { .. }) => Some(Self::Unstable),
+            (Self::MigratingToHomelab, Trigger::SyncFailed { .. }) => Some(Self::Unstable),
+
+            // Agent disconnect during migration → abort, recover
+            (Self::MigratingToPc, Trigger::AgentDisconnected { .. }) => Some(Self::HomelabActive),
+
+            // Unstable recovery
+            (Self::Unstable, Trigger::SyncResolved) => Some(Self::HomelabActive),
+            (Self::Unstable, Trigger::AgentConnected) => Some(Self::MigratingToPc),
+
+            // Reset from any state
+            (_, Trigger::Reset) => Some(Self::HomelabActive),
+
             _ => None,
         }
     }
@@ -50,7 +75,7 @@ impl SystemState {
 
     pub fn active_node(&self) -> Option<&'static str> {
         match self {
-            Self::HomelabActive => Some("homelab"),
+            Self::HomelabActive | Self::Unstable => Some("homelab"),
             Self::PcActive => Some("pc"),
             _ => None,
         }
@@ -64,7 +89,7 @@ impl std::fmt::Display for SystemState {
             Self::MigratingToPc => write!(f, "MIGRATING_TO_PC"),
             Self::PcActive => write!(f, "PC_ACTIVE"),
             Self::MigratingToHomelab => write!(f, "MIGRATING_TO_HOMELAB"),
-            Self::Degraded => write!(f, "DEGRADED"),
+            Self::Unstable => write!(f, "UNSTABLE"),
         }
     }
 }
@@ -74,85 +99,92 @@ mod tests {
     use super::*;
 
     #[test]
-    fn homelab_active_agent_connects() {
-        let state = SystemState::HomelabActive;
-        assert_eq!(
-            state.transition(&Trigger::AgentConnected),
-            Some(SystemState::MigratingToPc)
-        );
-    }
-
-    #[test]
-    fn migrating_to_pc_succeeds() {
-        let state = SystemState::MigratingToPc;
-        assert_eq!(
-            state.transition(&Trigger::MigrationSucceeded),
-            Some(SystemState::PcActive)
-        );
-    }
-
-    #[test]
-    fn migrating_to_pc_fails() {
-        let state = SystemState::MigratingToPc;
-        assert_eq!(
-            state.transition(&Trigger::MigrationFailed {
-                reason: "sync failed".into()
-            }),
-            Some(SystemState::Degraded)
-        );
-    }
-
-    #[test]
-    fn pc_active_agent_disconnects() {
-        let state = SystemState::PcActive;
-        assert_eq!(
-            state.transition(&Trigger::AgentDisconnected { graceful: true }),
-            Some(SystemState::MigratingToHomelab)
-        );
-    }
-
-    #[test]
-    fn migrating_to_homelab_succeeds() {
-        let state = SystemState::MigratingToHomelab;
-        assert_eq!(
-            state.transition(&Trigger::MigrationSucceeded),
-            Some(SystemState::HomelabActive)
-        );
-    }
-
-    #[test]
-    fn degraded_manual_override() {
-        let state = SystemState::Degraded;
-        assert_eq!(
-            state.transition(&Trigger::ManualOverride {
-                target: SystemState::HomelabActive
-            }),
-            Some(SystemState::HomelabActive)
-        );
-    }
-
-    #[test]
-    fn invalid_transition_returns_none() {
-        let state = SystemState::HomelabActive;
-        assert_eq!(state.transition(&Trigger::MigrationSucceeded), None);
-    }
-
-    #[test]
-    fn full_cycle() {
+    fn normal_full_cycle() {
         let mut state = SystemState::HomelabActive;
-
         state = state.transition(&Trigger::AgentConnected).unwrap();
         assert_eq!(state, SystemState::MigratingToPc);
-
         state = state.transition(&Trigger::MigrationSucceeded).unwrap();
         assert_eq!(state, SystemState::PcActive);
-
-        state = state
-            .transition(&Trigger::AgentDisconnected { graceful: true })
-            .unwrap();
+        state = state.transition(&Trigger::AgentDisconnected { graceful: true }).unwrap();
         assert_eq!(state, SystemState::MigratingToHomelab);
-
         state = state.transition(&Trigger::MigrationSucceeded).unwrap();
         assert_eq!(state, SystemState::HomelabActive);
+    }
+
+    #[test]
+    fn migration_failed_recovers_to_homelab() {
+        let state = SystemState::MigratingToPc;
+        assert_eq!(
+            state.transition(&Trigger::MigrationFailed { reason: "timeout".into() }),
+            Some(SystemState::HomelabActive)
+        );
+
+        let state = SystemState::MigratingToHomelab;
+        assert_eq!(
+            state.transition(&Trigger::MigrationFailed { reason: "start failed".into() }),
+            Some(SystemState::HomelabActive)
+        );
+    }
+
+    #[test]
+    fn sync_failed_enters_unstable() {
+        let state = SystemState::MigratingToPc;
+        assert_eq!(
+            state.transition(&Trigger::SyncFailed { reason: "rsync error".into() }),
+            Some(SystemState::Unstable)
+        );
+
+        let state = SystemState::MigratingToHomelab;
+        assert_eq!(
+            state.transition(&Trigger::SyncFailed { reason: "pc unreachable".into() }),
+            Some(SystemState::Unstable)
+        );
+    }
+
+    #[test]
+    fn unstable_recovery_paths() {
+        let state = SystemState::Unstable;
+
+        // Re-sync resolves
+        assert_eq!(state.transition(&Trigger::SyncResolved), Some(SystemState::HomelabActive));
+
+        // Agent reconnect triggers fresh migration
+        assert_eq!(state.transition(&Trigger::AgentConnected), Some(SystemState::MigratingToPc));
+    }
+
+    #[test]
+    fn agent_disconnect_during_migration_aborts() {
+        let state = SystemState::MigratingToPc;
+        assert_eq!(
+            state.transition(&Trigger::AgentDisconnected { graceful: false }),
+            Some(SystemState::HomelabActive)
+        );
+    }
+
+    #[test]
+    fn reset_from_every_state() {
+        for state in [
+            SystemState::HomelabActive,
+            SystemState::MigratingToPc,
+            SystemState::PcActive,
+            SystemState::MigratingToHomelab,
+            SystemState::Unstable,
+        ] {
+            assert_eq!(state.transition(&Trigger::Reset), Some(SystemState::HomelabActive));
+        }
+    }
+
+    #[test]
+    fn invalid_transitions_return_none() {
+        assert_eq!(SystemState::HomelabActive.transition(&Trigger::MigrationSucceeded), None);
+        assert_eq!(SystemState::PcActive.transition(&Trigger::AgentConnected), None);
+        assert_eq!(SystemState::PcActive.transition(&Trigger::MigrationSucceeded), None);
+    }
+
+    #[test]
+    fn degraded_deserializes_as_unstable() {
+        let json = r#""degraded""#;
+        let state: SystemState = serde_json::from_str(json).unwrap();
+        assert_eq!(state, SystemState::Unstable);
     }
 }

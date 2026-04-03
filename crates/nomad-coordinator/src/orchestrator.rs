@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use chrono::{DateTime, Utc};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tonic::Status;
 use tracing::{error, info, warn};
 
@@ -13,50 +14,65 @@ use nomad_core::state::{SystemState, Trigger};
 use nomad_plugin::registry::PluginRegistry;
 use nomad_process::health::check_server_ready;
 use nomad_process::manager::McProcessManager;
-use nomad_proxy::VelocityClient;
 use nomad_proxy::protocol::ProxyStatus;
+use nomad_proxy::VelocityClient;
 use nomad_rcon::RconClient;
 use nomad_sync::rsync::RsyncRunner;
 use nomad_proto::nomad::v1::*;
 
 use crate::state_persist;
 
-/// Shared coordinator state protected by RwLock.
+// =============================================================================
+// State
+// =============================================================================
+
 pub struct CoordinatorState {
     pub system_state: SystemState,
     pub agent_connected: bool,
     pub agent_hostname: Option<String>,
-    pub agent_addr: Option<String>,
     pub config: CoordinatorConfig,
+
+    /// Persistent handle to the homelab MC server process.
+    pub homelab_mc: Arc<Mutex<McProcessManager>>,
 
     /// Channel to send commands to the connected agent.
     pub agent_tx: Option<mpsc::Sender<Result<CoordinatorMessage, Status>>>,
 
     /// Heartbeat tracking.
-    pub last_heartbeat: Option<Instant>,
+    pub last_heartbeat: Option<std::time::Instant>,
 
     /// Oneshot channels for waiting on agent responses.
     pub pending_server_ready: Option<oneshot::Sender<ServerReady>>,
     pub pending_server_stopped: Option<oneshot::Sender<ServerStopped>>,
     pub pending_sync_complete: Option<oneshot::Sender<SyncComplete>>,
 
+    /// Sync tracking (persisted).
+    pub last_successful_sync: Option<DateTime<Utc>>,
+    pub sync_failure_reason: Option<String>,
+
     /// Event history ring buffer.
     pub events: std::collections::VecDeque<Event>,
 }
 
 impl CoordinatorState {
-    pub fn new(system_state: SystemState, config: CoordinatorConfig) -> Self {
+    pub fn new(
+        system_state: SystemState,
+        config: CoordinatorConfig,
+        homelab_mc: Arc<Mutex<McProcessManager>>,
+    ) -> Self {
         Self {
             system_state,
             agent_connected: false,
             agent_hostname: None,
-            agent_addr: None,
             config,
+            homelab_mc,
             agent_tx: None,
             last_heartbeat: None,
             pending_server_ready: None,
             pending_server_stopped: None,
             pending_sync_complete: None,
+            last_successful_sync: None,
+            sync_failure_reason: None,
             events: std::collections::VecDeque::with_capacity(200),
         }
     }
@@ -76,17 +92,17 @@ impl CoordinatorState {
         info!(%old, %new, "State transition");
         self.system_state = new;
 
-        // Persist state
-        if let Err(e) = state_persist::save_state(&self.config.general.state_file, new).await {
+        if let Err(e) = state_persist::save_state(
+            &self.config.general.state_file,
+            new,
+            self.last_successful_sync,
+        )
+        .await
+        {
             error!(error = %e, "Failed to persist state");
         }
 
-        // Dispatch hook
-        registry
-            .dispatch(&HookPoint::StateChanged { old, new })
-            .await;
-
-        // Record event
+        registry.dispatch(&HookPoint::StateChanged { old, new }).await;
         self.record_event("state_changed", &format!("{old} → {new}"));
 
         Ok(new)
@@ -134,13 +150,82 @@ impl std::fmt::Display for CoordinatorState {
 }
 
 // =============================================================================
-// Migration orchestration
+// ensure_homelab_running — the universal recovery function
 // =============================================================================
 
-/// Migrate from Homelab to PC.
-///
-/// Sequence: RCON save-all → stop homelab MC → rsync homelab→PC → agent starts MC →
-/// wait for ready → switch Velocity → transition to PcActive.
+/// Guarantees the homelab MC server is running and Velocity points to it.
+/// Does NOT transition state — the caller decides HomelabActive vs Unstable.
+pub async fn ensure_homelab_running(
+    state: &Arc<RwLock<CoordinatorState>>,
+    registry: &Arc<RwLock<PluginRegistry>>,
+) {
+    let (homelab_mc, config) = {
+        let s = state.read().await;
+        let from = s.system_state;
+        registry
+            .read()
+            .await
+            .dispatch(&HookPoint::RecoveryStarted { from })
+            .await;
+        (s.homelab_mc.clone(), s.config.clone())
+    };
+
+    // Start MC server if not running
+    {
+        let mut mc = homelab_mc.lock().await;
+        if !mc.is_running() {
+            info!("Starting homelab MC server...");
+            match mc.start().await {
+                Ok(pid) => {
+                    info!(pid, "Homelab MC server process started");
+                    registry
+                        .read()
+                        .await
+                        .dispatch(&HookPoint::ServerStarted {
+                            node: "homelab".into(),
+                            pid,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    error!(error = %e, "Failed to start homelab MC server");
+                    return;
+                }
+            }
+        } else {
+            info!("Homelab MC server already running");
+        }
+    }
+
+    // Wait for SLP readiness
+    let mc_port = config.minecraft.rcon_port.saturating_sub(10); // convention: server port = rcon_port - 10
+    // Actually use a fixed port from server.properties; for now use 25566 as the homelab port
+    let mc_addr = SocketAddr::from(([127, 0, 0, 1], 25566));
+    let mut ready = false;
+    for _ in 0..120 {
+        if check_server_ready(mc_addr, Duration::from_secs(2)).await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if !ready {
+        warn!("Homelab MC readiness timed out, proceeding — server may still be loading");
+    }
+
+    // Switch Velocity to homelab
+    if let Err(e) = set_velocity_active(&config, "homelab").await {
+        warn!(error = %e, "Failed to switch Velocity to homelab");
+    }
+    if let Err(e) = set_velocity_status(&config, ProxyStatus::Online).await {
+        warn!(error = %e, "Failed to set Velocity online");
+    }
+}
+
+// =============================================================================
+// Migrate: Homelab → PC
+// =============================================================================
+
 pub async fn migrate_to_pc(
     state: &Arc<RwLock<CoordinatorState>>,
     registry: &Arc<RwLock<PluginRegistry>>,
@@ -151,13 +236,11 @@ pub async fn migrate_to_pc(
     {
         let reg = registry.read().await;
         let mut s = state.write().await;
-
         reg.dispatch(&HookPoint::PreMigration {
             from: SystemState::HomelabActive,
             to: SystemState::PcActive,
         })
         .await;
-
         if let Err(e) = s.transition(&Trigger::AgentConnected, &reg).await {
             error!(error = %e, "Failed to transition to MigratingToPc");
             return;
@@ -167,48 +250,54 @@ pub async fn migrate_to_pc(
     let config = state.read().await.config.clone();
 
     // 2. Tell Velocity we're migrating
-    if let Err(e) = set_velocity_status(&config, ProxyStatus::Migrating).await {
-        warn!(error = %e, "Failed to set Velocity migrating status");
-    }
+    let _ = set_velocity_status(&config, ProxyStatus::Migrating).await;
 
-    // 3. RCON save-all + stop on homelab MC server
+    // 3. RCON save-all + stop homelab MC
+    let homelab_mc = state.read().await.homelab_mc.clone();
     let rcon_addr = SocketAddr::from(([127, 0, 0, 1], config.minecraft.rcon_port));
     let save_timeout = Duration::from_secs(config.minecraft.save_timeout_secs);
-    match rcon_save_and_stop(rcon_addr, &config.minecraft.rcon_password, save_timeout).await {
-        Ok(()) => info!("Homelab MC server stopped via RCON"),
-        Err(e) => warn!(error = %e, "RCON save/stop failed, will try process kill"),
+    if let Err(e) = rcon_save_and_stop(rcon_addr, &config.minecraft.rcon_password, save_timeout).await {
+        warn!(error = %e, "RCON save/stop failed, force-stopping process");
+        let mut mc = homelab_mc.lock().await;
+        let _ = mc.stop(Duration::from_secs(10)).await;
     }
 
-    // 4. Wait for homelab MC process to exit (give it a moment after RCON stop)
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // 4. Wait for homelab MC to exit
+    {
+        let mut mc = homelab_mc.lock().await;
+        if mc.is_running() {
+            let _ = mc.stop(Duration::from_secs(15)).await;
+        }
+    }
 
     // 5. Rsync homelab → PC
     let agent_hostname = state.read().await.agent_hostname.clone().unwrap_or_default();
     let rsync_runner = build_rsync_runner(&config);
     let source = format!("{}/", config.minecraft.server_dir.display());
-    let destination = format!(
-        "{agent_hostname}:{}",
-        config.minecraft.server_dir.display()
-    );
+    let destination = format!("{agent_hostname}:{}", config.minecraft.server_dir.display());
     info!(%source, %destination, "Starting rsync homelab → PC");
     match rsync_runner.sync(&source, &destination, true).await {
         Ok(result) => {
-            info!(
-                bytes = result.bytes_transferred,
-                duration_ms = result.duration_ms,
-                "Rsync complete"
-            );
-
+            info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Rsync complete");
+            let mut s = state.write().await;
+            s.last_successful_sync = Some(Utc::now());
+            s.sync_failure_reason = None;
+            drop(s);
             registry.read().await.dispatch(&HookPoint::PostSync {
                 bytes_transferred: result.bytes_transferred,
                 duration_ms: result.duration_ms,
             }).await;
         }
         Err(e) => {
-            error!(error = %e, "Rsync failed, aborting migration");
+            error!(error = %e, "Rsync failed — entering Unstable (no server will run)");
             let reg = registry.read().await;
             let mut s = state.write().await;
-            let _ = s.transition(&Trigger::MigrationFailed { reason: e.to_string() }, &reg).await;
+            s.sync_failure_reason = Some(e.to_string());
+            let _ = s.transition(&Trigger::SyncFailed { reason: e.to_string() }, &reg).await;
+            reg.dispatch(&HookPoint::Unstable { reason: e.to_string() }).await;
+            drop(s);
+            drop(reg);
+            enter_unstable(&state.read().await.config.clone(), &state.read().await.homelab_mc.clone()).await;
             return;
         }
     }
@@ -222,41 +311,42 @@ pub async fn migrate_to_pc(
             })),
         };
         if let Err(e) = s.send_to_agent(cmd).await {
-            error!(error = %e, "Failed to send StartServer to agent");
+            error!(error = %e, "Failed to send StartServer to agent — recovering");
+            drop(s);
             let reg = registry.read().await;
             let mut s = state.write().await;
             let _ = s.transition(&Trigger::MigrationFailed { reason: e.to_string() }, &reg).await;
+            drop(s);
+            drop(reg);
+            ensure_homelab_running(state, registry).await;
             return;
         }
     }
 
-    // 7. Wait for ServerReady from agent
-    let server_ready = wait_for_server_ready(state).await;
-    match server_ready {
+    // 7. Wait for ServerReady
+    match wait_for_server_ready(state).await {
         Ok(ready) => {
             info!(port = ready.port, pid = ready.pid, "PC MC server is ready");
-
             registry.read().await.dispatch(&HookPoint::ServerStarted {
                 node: "pc".into(),
                 pid: ready.pid as u32,
             }).await;
         }
         Err(e) => {
-            error!(error = %e, "Timed out waiting for PC server ready");
+            error!(error = %e, "Timed out waiting for PC server — recovering");
             let reg = registry.read().await;
             let mut s = state.write().await;
             let _ = s.transition(&Trigger::MigrationFailed { reason: e.to_string() }, &reg).await;
+            drop(s);
+            drop(reg);
+            ensure_homelab_running(state, registry).await;
             return;
         }
     }
 
-    // 8. Switch Velocity to PC backend
-    if let Err(e) = set_velocity_active(&config, "pc").await {
-        warn!(error = %e, "Failed to switch Velocity to PC");
-    }
-    if let Err(e) = set_velocity_status(&config, ProxyStatus::Online).await {
-        warn!(error = %e, "Failed to set Velocity online");
-    }
+    // 8. Switch Velocity to PC
+    let _ = set_velocity_active(&config, "pc").await;
+    let _ = set_velocity_status(&config, ProxyStatus::Online).await;
 
     // 9. Transition to PcActive
     {
@@ -266,20 +356,19 @@ pub async fn migrate_to_pc(
             error!(error = %e, "Failed to transition to PcActive");
             return;
         }
-
         reg.dispatch(&HookPoint::PostMigration {
             from: SystemState::HomelabActive,
             to: SystemState::PcActive,
-        })
-        .await;
+        }).await;
     }
 
     info!("Migration complete: now PC_ACTIVE");
 }
 
-/// Migrate from PC back to Homelab.
-///
-/// Triggered when agent disconnects (graceful or timeout).
+// =============================================================================
+// Migrate: PC → Homelab
+// =============================================================================
+
 pub async fn migrate_to_homelab(
     state: &Arc<RwLock<CoordinatorState>>,
     registry: &Arc<RwLock<PluginRegistry>>,
@@ -291,13 +380,10 @@ pub async fn migrate_to_homelab(
     {
         let reg = registry.read().await;
         let mut s = state.write().await;
-
         reg.dispatch(&HookPoint::PreMigration {
             from: SystemState::PcActive,
             to: SystemState::HomelabActive,
-        })
-        .await;
-
+        }).await;
         if let Err(e) = s.transition(&Trigger::AgentDisconnected { graceful }, &reg).await {
             error!(error = %e, "Failed to transition to MigratingToHomelab");
             return;
@@ -305,135 +391,121 @@ pub async fn migrate_to_homelab(
     }
 
     let config = state.read().await.config.clone();
+    let _ = set_velocity_status(&config, ProxyStatus::Migrating).await;
 
-    // 2. Tell Velocity we're migrating
-    if let Err(e) = set_velocity_status(&config, ProxyStatus::Migrating).await {
-        warn!(error = %e, "Failed to set Velocity migrating status");
-    }
-
-    // 3. If graceful and agent is still reachable, it already stopped the server.
-    //    Try rsync from PC → homelab. If PC is unreachable, skip and use last data.
+    // 2. Rsync PC → homelab (best effort)
     let agent_hostname = state.read().await.agent_hostname.clone().unwrap_or_default();
+    let mut sync_failed = false;
+    let mut sync_error: Option<String> = None;
+
     if !agent_hostname.is_empty() {
         let rsync_runner = build_rsync_runner(&config);
-        let source = format!(
-            "{agent_hostname}:{}/",
-            config.minecraft.server_dir.display()
-        );
+        let source = format!("{agent_hostname}:{}/", config.minecraft.server_dir.display());
         let destination = format!("{}/", config.minecraft.server_dir.display());
         info!(%source, %destination, "Attempting rsync PC → homelab");
         match rsync_runner.sync(&source, &destination, true).await {
             Ok(result) => {
-                info!(
-                    bytes = result.bytes_transferred,
-                    duration_ms = result.duration_ms,
-                    "Rsync from PC complete"
-                );
+                info!(bytes = result.bytes_transferred, duration_ms = result.duration_ms, "Rsync complete");
+                let mut s = state.write().await;
+                s.last_successful_sync = Some(Utc::now());
+                s.sync_failure_reason = None;
+                drop(s);
                 registry.read().await.dispatch(&HookPoint::PostSync {
                     bytes_transferred: result.bytes_transferred,
                     duration_ms: result.duration_ms,
                 }).await;
             }
             Err(e) => {
-                warn!(
-                    error = %e,
-                    "Rsync from PC failed (PC may be unreachable), using last known data"
-                );
+                warn!(error = %e, "Rsync from PC failed — will start homelab with last known data");
+                sync_failed = true;
+                sync_error = Some(e.to_string());
+                state.write().await.sync_failure_reason = Some(e.to_string());
             }
         }
     } else {
-        warn!("No agent hostname known, skipping rsync — using last known data");
+        warn!("No agent hostname known, skipping rsync");
     }
 
-    // 4. Start homelab MC server
-    let mut local_mc = McProcessManager::new(
-        config.minecraft.server_dir.clone(),
-        config.minecraft.start_command.clone(),
-    );
-
-    match local_mc.start().await {
-        Ok(pid) => {
-            info!(pid, "Homelab MC server started, waiting for readiness");
-        }
-        Err(e) => {
-            error!(error = %e, "Failed to start homelab MC server");
+    // 3. Transition and recover based on sync result
+    if sync_failed {
+        let reason = sync_error.unwrap_or_else(|| "rsync failed".into());
+        {
             let reg = registry.read().await;
             let mut s = state.write().await;
-            let _ = s.transition(&Trigger::MigrationFailed { reason: e.to_string() }, &reg).await;
-            return;
+            let _ = s.transition(&Trigger::SyncFailed { reason: reason.clone() }, &reg).await;
+            reg.dispatch(&HookPoint::Unstable { reason: reason.clone() }).await;
         }
-    }
-
-    // 5. Wait for homelab MC server to be ready
-    let mc_addr = SocketAddr::from(([127, 0, 0, 1], 25566)); // homelab runs on 25566 (Velocity on 25565)
-    let mut ready = false;
-    for _ in 0..120 {
-        if check_server_ready(mc_addr, Duration::from_secs(2)).await {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    if !ready {
-        warn!("Homelab MC server readiness check timed out, proceeding anyway");
-    }
-
-    registry.read().await.dispatch(&HookPoint::ServerStarted {
-        node: "homelab".into(),
-        pid: local_mc.pid().unwrap_or(0),
-    }).await;
-
-    // 6. Switch Velocity to homelab backend
-    if let Err(e) = set_velocity_active(&config, "homelab").await {
-        warn!(error = %e, "Failed to switch Velocity to homelab");
-    }
-    if let Err(e) = set_velocity_status(&config, ProxyStatus::Online).await {
-        warn!(error = %e, "Failed to set Velocity online");
-    }
-
-    // 7. Transition to HomelabActive
-    {
+        let config = state.read().await.config.clone();
+        let homelab_mc = state.read().await.homelab_mc.clone();
+        enter_unstable(&config, &homelab_mc).await;
+        info!("Migration complete: now UNSTABLE (sync failed, no server running)");
+    } else {
+        ensure_homelab_running(state, registry).await;
         let reg = registry.read().await;
         let mut s = state.write().await;
-        if let Err(e) = s.transition(&Trigger::MigrationSucceeded, &reg).await {
-            error!(error = %e, "Failed to transition to HomelabActive");
-            return;
-        }
-
+        let _ = s.transition(&Trigger::MigrationSucceeded, &reg).await;
         reg.dispatch(&HookPoint::PostMigration {
             from: SystemState::PcActive,
             to: SystemState::HomelabActive,
-        })
-        .await;
+        }).await;
+        info!("Migration complete: now HOMELAB_ACTIVE");
     }
+}
 
-    info!("Migration complete: now HOMELAB_ACTIVE");
+// =============================================================================
+// Abort migration (agent disconnect during MigratingToPc)
+// =============================================================================
+
+pub async fn abort_migration_to_pc(
+    state: &Arc<RwLock<CoordinatorState>>,
+    registry: &Arc<RwLock<PluginRegistry>>,
+) {
+    warn!("Agent disconnected during migration to PC — aborting, recovering homelab");
+
+    ensure_homelab_running(state, registry).await;
+
+    let reg = registry.read().await;
+    let mut s = state.write().await;
+    let _ = s.transition(&Trigger::AgentDisconnected { graceful: false }, &reg).await;
+    info!("Abort complete: now HOMELAB_ACTIVE");
 }
 
 // =============================================================================
 // Helpers
 // =============================================================================
 
-async fn rcon_save_and_stop(
-    addr: SocketAddr,
-    password: &str,
-    save_timeout: Duration,
-) -> Result<()> {
+/// Stop any running homelab MC process and set Velocity to UNSTABLE so players
+/// are rejected with an operator error. Called when entering Unstable state.
+pub async fn enter_unstable_pub(config: &CoordinatorConfig, homelab_mc: &Arc<Mutex<McProcessManager>>) {
+    enter_unstable(config, homelab_mc).await;
+}
+
+async fn enter_unstable(config: &CoordinatorConfig, homelab_mc: &Arc<Mutex<McProcessManager>>) {
+    // Stop MC if it happens to be running
+    {
+        let mut mc = homelab_mc.lock().await;
+        if mc.is_running() {
+            info!("Stopping homelab MC (entering Unstable)");
+            let _ = mc.stop(Duration::from_secs(15)).await;
+        }
+    }
+    // Tell Velocity to reject connections
+    if let Err(e) = set_velocity_status(config, ProxyStatus::Unstable).await {
+        warn!(error = %e, "Failed to set Velocity to unstable");
+    }
+}
+
+async fn rcon_save_and_stop(addr: SocketAddr, password: &str, save_timeout: Duration) -> Result<()> {
     let mut rcon = RconClient::connect(addr, password)
         .await
         .context("RCON connect failed")?;
-
     info!("Notifying players of migration");
-    rcon.command("say Server migrating, please wait...")
-        .await
-        .ok();
-
+    rcon.command("say Server migrating, please wait...").await.ok();
     info!("Sending save-all flush (timeout: {:?})", save_timeout);
     match rcon.save_all_and_wait(save_timeout).await {
         Ok(response) => info!(%response, "Save completed"),
-        Err(e) => warn!(error = %e, "Save may not have completed fully, proceeding anyway"),
+        Err(e) => warn!(error = %e, "Save may not have completed fully"),
     }
-
     info!("Sending stop via RCON");
     rcon.command("stop").await.context("stop failed")?;
     Ok(())
@@ -449,27 +521,19 @@ pub fn build_rsync_runner(config: &CoordinatorConfig) -> RsyncRunner {
 
 async fn set_velocity_status(config: &CoordinatorConfig, status: ProxyStatus) -> Result<()> {
     let addr: SocketAddr = config.proxy.velocity_command_addr.parse()?;
-    let client = VelocityClient::new(addr);
-    client.set_status(status).await?;
+    VelocityClient::new(addr).set_status(status).await?;
     Ok(())
 }
 
 async fn set_velocity_active(config: &CoordinatorConfig, backend: &str) -> Result<()> {
     let addr: SocketAddr = config.proxy.velocity_command_addr.parse()?;
-    let client = VelocityClient::new(addr);
-    client.set_active(backend).await?;
+    VelocityClient::new(addr).set_active(backend).await?;
     Ok(())
 }
 
-async fn wait_for_server_ready(
-    state: &Arc<RwLock<CoordinatorState>>,
-) -> Result<ServerReady> {
+async fn wait_for_server_ready(state: &Arc<RwLock<CoordinatorState>>) -> Result<ServerReady> {
     let (tx, rx) = oneshot::channel();
-    {
-        let mut s = state.write().await;
-        s.pending_server_ready = Some(tx);
-    }
-
+    state.write().await.pending_server_ready = Some(tx);
     tokio::time::timeout(Duration::from_secs(300), rx)
         .await
         .map_err(|_| anyhow::anyhow!("Timed out waiting for ServerReady (5 min)"))?

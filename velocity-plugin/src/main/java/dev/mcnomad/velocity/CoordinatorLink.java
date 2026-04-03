@@ -113,6 +113,7 @@ public class CoordinatorLink {
                     case "online" -> ServerSwitcher.ProxyStatus.ONLINE;
                     case "migrating" -> ServerSwitcher.ProxyStatus.MIGRATING;
                     case "offline" -> ServerSwitcher.ProxyStatus.OFFLINE;
+                    case "unstable" -> ServerSwitcher.ProxyStatus.UNSTABLE;
                     default -> ServerSwitcher.ProxyStatus.ONLINE;
                 };
                 switcher.setStatus(proxyStatus);

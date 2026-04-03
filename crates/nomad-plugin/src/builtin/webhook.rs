@@ -81,9 +81,9 @@ impl Plugin for WebhookPlugin {
                     webhook::COLOR_RED
                 },
             ),
-            HookPoint::Degraded { reason } => (
-                "DEGRADED STATE",
-                format!("System entered degraded state: {reason}"),
+            HookPoint::Unstable { reason } => (
+                "UNSTABLE STATE",
+                format!("System unstable — data may be stale: {reason}"),
                 webhook::COLOR_RED,
             ),
             HookPoint::PostSync {

@@ -7,7 +7,7 @@ if not "%NOMAD_SERVER_DIR%"=="" cd /d "%NOMAD_SERVER_DIR%"
 
 set JAR=server.jar
 set PROJECT=paper
-if "%MC_VERSION%"=="" set MC_VERSION=1.21.4
+if "%MC_VERSION%"=="" set MC_VERSION=1.21.11
 if "%MEMORY%"=="" set MEMORY=1G
 
 if exist "%JAR%" goto start
