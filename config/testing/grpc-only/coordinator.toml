@@ -1,0 +1,36 @@
+# gRPC-only test: no MC server or Velocity needed.
+# Tests: agent handshake, heartbeats, state transitions, error handling.
+# The coordinator will attempt RCON/rsync and fail gracefully → DEGRADED state.
+
+[general]
+state_file = "test-env/state.json"
+
+[proxy]
+velocity_command_addr = "127.0.0.1:9802"
+
+[grpc]
+agent_listen = "127.0.0.1:9800"
+control_listen = "127.0.0.1:9801"
+
+[minecraft]
+server_dir = "/tmp/mc-nomad-test"
+start_command = "echo no-server"
+rcon_port = 25575
+rcon_password = "testing"
+save_timeout_secs = 5
+
+[agent]
+heartbeat_timeout_secs = 30
+
+[sync]
+rsync_binary = "rsync"
+periodic_sync_interval_secs = 9999
+max_retries = 1
+exclude = []
+
+[snapshots]
+enabled = false
+
+[logging]
+level = "debug"
+format = "pretty"

@@ -40,6 +40,9 @@ pub struct MinecraftConfig {
     pub start_command: String,
     pub rcon_port: u16,
     pub rcon_password: String,
+    /// Timeout in seconds to wait for `save-all flush` to complete.
+    #[serde(default = "default_save_timeout")]
+    pub save_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +145,9 @@ fn default_log_level() -> String {
 }
 fn default_log_format() -> String {
     "pretty".into()
+}
+fn default_save_timeout() -> u64 {
+    60
 }
 fn default_rsync_binary() -> String {
     "rsync".into()

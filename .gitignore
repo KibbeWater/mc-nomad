@@ -21,5 +21,24 @@ Thumbs.db
 *.env
 credentials.json
 
+# Example runtime files (JARs, worlds, logs, caches)
+example/**/*.jar
+example/**/world*/
+example/**/logs/
+example/**/crash-reports/
+example/**/libraries/
+example/**/versions/
+example/**/cache/
+example/**/config/
+example/**/*.json
+!example/**/server.properties
+!example/**/eula.txt
+!example/**/velocity.toml
+!example/**/forwarding.secret
+!example/**/.gitkeep
+
+# Local testing overrides
+config/testing/**/*.local.toml
+
 # AI
 .claude/

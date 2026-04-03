@@ -1,18 +1,24 @@
+use std::sync::Arc;
+
 use anyhow::Result;
+use tokio::sync::{mpsc, Mutex};
 use tokio_stream::StreamExt;
 use tonic::Request;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use nomad_core::config::AgentNodeConfig;
 use nomad_proto::nomad::v1::agent_service_client::AgentServiceClient;
 use nomad_proto::nomad::v1::*;
+
+use crate::executor::Executor;
 
 pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) -> Result<()> {
     info!(addr = coordinator_addr, "Connecting to coordinator");
 
     let mut client = AgentServiceClient::connect(coordinator_addr.to_string()).await?;
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(32);
+    let executor = Arc::new(Mutex::new(Executor::new(config)));
+    let (tx, rx) = mpsc::channel::<AgentMessage>(32);
 
     // Send Hello message
     let hello = AgentMessage {
@@ -27,14 +33,38 @@ pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) ->
 
     // Start heartbeat task
     let heartbeat_tx = tx.clone();
+    let heartbeat_executor = executor.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
         loop {
             interval.tick().await;
+
+            // Include server status in heartbeat
+            let server_info = {
+                let mut ex = heartbeat_executor.lock().await;
+                if ex.is_running() {
+                    Some(ServerInfo {
+                        status: McServerStatus::Running.into(),
+                        player_count: None,
+                        max_players: None,
+                        pid: None,
+                        port: None,
+                    })
+                } else {
+                    Some(ServerInfo {
+                        status: McServerStatus::Stopped.into(),
+                        player_count: None,
+                        max_players: None,
+                        pid: None,
+                        port: None,
+                    })
+                }
+            };
+
             let hb = AgentMessage {
                 payload: Some(agent_message::Payload::Heartbeat(Heartbeat {
                     timestamp: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
-                    server_info: None,
+                    server_info,
                     cpu_usage: None,
                     memory_available_bytes: None,
                 })),
@@ -55,28 +85,7 @@ pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) ->
     while let Some(msg) = inbound.next().await {
         match msg {
             Ok(cmd) => {
-                match cmd.payload {
-                    Some(coordinator_message::Payload::StartServer(_start)) => {
-                        info!("Received START_SERVER command");
-                        // TODO: start MC server via executor
-                    }
-                    Some(coordinator_message::Payload::StopServer(_stop)) => {
-                        info!("Received STOP_SERVER command");
-                        // TODO: stop MC server via executor
-                    }
-                    Some(coordinator_message::Payload::RunSync(_sync)) => {
-                        info!("Received RUN_SYNC command");
-                        // TODO: run rsync
-                    }
-                    Some(coordinator_message::Payload::Ping(_ping)) => {
-                        tracing::trace!("Received PING");
-                    }
-                    Some(coordinator_message::Payload::MeasureLinkSpeed(_speed)) => {
-                        info!("Received MEASURE_LINK_SPEED command");
-                        // TODO: run speed test
-                    }
-                    None => {}
-                }
+                handle_command(cmd, &executor, &tx).await;
             }
             Err(e) => {
                 warn!(error = %e, "Error receiving from coordinator");
@@ -87,6 +96,152 @@ pub async fn run_agent_loop(coordinator_addr: &str, config: &AgentNodeConfig) ->
 
     warn!("Connection to coordinator lost");
     Ok(())
+}
+
+async fn handle_command(
+    cmd: CoordinatorMessage,
+    executor: &Arc<Mutex<Executor>>,
+    tx: &mpsc::Sender<AgentMessage>,
+) {
+    match cmd.payload {
+        Some(coordinator_message::Payload::StartServer(_start)) => {
+            info!("Received START_SERVER command");
+            let exec = executor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut ex = exec.lock().await;
+                match ex.start_server().await {
+                    Ok(result) => {
+                        let msg = AgentMessage {
+                            payload: Some(agent_message::Payload::ServerReady(ServerReady {
+                                port: result.port as u32,
+                                pid: result.pid as i32,
+                            })),
+                        };
+                        let _ = tx.send(msg).await;
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Failed to start server");
+                        // Report as stopped with error
+                        let msg = AgentMessage {
+                            payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
+                                exit_code: -1,
+                                was_graceful: false,
+                            })),
+                        };
+                        let _ = tx.send(msg).await;
+                    }
+                }
+            });
+        }
+        Some(coordinator_message::Payload::StopServer(stop)) => {
+            info!(save_first = stop.save_first, timeout_ms = stop.timeout_ms, "Received STOP_SERVER command");
+            let exec = executor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut ex = exec.lock().await;
+                match ex.stop_server(stop.save_first, stop.timeout_ms).await {
+                    Ok(result) => {
+                        let msg = AgentMessage {
+                            payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
+                                exit_code: result.exit_code,
+                                was_graceful: result.was_graceful,
+                            })),
+                        };
+                        let _ = tx.send(msg).await;
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Failed to stop server");
+                        let msg = AgentMessage {
+                            payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
+                                exit_code: -1,
+                                was_graceful: false,
+                            })),
+                        };
+                        let _ = tx.send(msg).await;
+                    }
+                }
+            });
+        }
+        Some(coordinator_message::Payload::RunSync(sync)) => {
+            info!(source = %sync.source_path, dest_host = %sync.destination_host, "Received RUN_SYNC command");
+            let exec = executor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let ex = exec.lock().await;
+                let result = ex
+                    .run_sync(&sync.source_path, &sync.destination_host, &sync.destination_path)
+                    .await;
+
+                let sync_result = match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        error!(error = %e, "Sync failed");
+                        crate::executor::SyncResult {
+                            bytes_transferred: 0,
+                            duration_ms: 0,
+                            success: false,
+                            error_message: Some(e.to_string()),
+                        }
+                    }
+                };
+
+                let msg = AgentMessage {
+                    payload: Some(agent_message::Payload::SyncComplete(
+                        nomad_proto::nomad::v1::SyncComplete {
+                            result: Some(nomad_proto::nomad::v1::SyncResult {
+                                success: sync_result.success,
+                                bytes_transferred: sync_result.bytes_transferred,
+                                duration_ms: sync_result.duration_ms,
+                                error_message: sync_result.error_message,
+                            }),
+                        },
+                    )),
+                };
+                let _ = tx.send(msg).await;
+            });
+        }
+        Some(coordinator_message::Payload::Ping(_)) => {
+            tracing::trace!("Received PING");
+        }
+        Some(coordinator_message::Payload::MeasureLinkSpeed(speed)) => {
+            info!(target = %speed.target_host, port = speed.target_port, "Received MEASURE_LINK_SPEED command");
+            let exec = executor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let ex = exec.lock().await;
+                match ex
+                    .measure_speed(
+                        &speed.target_host,
+                        speed.target_port as u16,
+                        speed.test_size_bytes,
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        let msg = AgentMessage {
+                            payload: Some(agent_message::Payload::LinkSpeedReport(
+                                LinkSpeedReport {
+                                    result: Some(LinkSpeedResult {
+                                        bandwidth_bytes_per_sec: result.bandwidth_bps,
+                                        latency_us: result.latency_us,
+                                        measured_at: Some(prost_types::Timestamp::from(
+                                            std::time::SystemTime::now(),
+                                        )),
+                                    }),
+                                },
+                            )),
+                        };
+                        let _ = tx.send(msg).await;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Link speed measurement failed");
+                    }
+                }
+            });
+        }
+        None => {}
+    }
 }
 
 fn gethostname() -> String {

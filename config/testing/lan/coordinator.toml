@@ -1,0 +1,49 @@
+# LAN test: coordinator on the homelab, agent on a separate PC.
+# Edit the IPs, paths, and credentials to match your environment.
+#
+# Prerequisites:
+#   - SSH key auth from homelab → PC (for rsync)
+#   - rsync installed on both machines
+#   - MC server installed on both machines
+#   - Velocity proxy running on homelab with nomad plugin
+#   - RCON enabled in both server.properties
+
+[general]
+state_file = "/var/lib/mc-nomad/state.json"
+
+[proxy]
+velocity_command_addr = "127.0.0.1:9802"
+
+[grpc]
+agent_listen = "0.0.0.0:9800"         # Listen on all interfaces for LAN agent
+control_listen = "127.0.0.1:9801"      # CLI access local only
+
+[minecraft]
+server_dir = "/opt/minecraft/server"
+start_command = "java -Xmx12G -jar server.jar --nogui"
+rcon_port = 25575
+rcon_password = "CHANGE_ME"
+save_timeout_secs = 60
+
+[agent]
+heartbeat_timeout_secs = 15
+
+[sync]
+rsync_binary = "rsync"
+ssh_key = "/home/mc/.ssh/id_ed25519"
+periodic_sync_interval_secs = 300
+max_retries = 3
+exclude = ["*.log", "crash-reports/", "logs/"]
+
+[snapshots]
+enabled = true
+directory = "/var/lib/mc-nomad/snapshots"
+retention_count = 3
+
+[logging]
+level = "info"
+format = "pretty"
+
+# [logging.seq]
+# endpoint = "http://seq.local:5341"
+# api_key = ""

@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Show current system status
+    /// Show current system status and tool health
     Status,
     /// Force a migration to a target node
     Migrate {
@@ -33,11 +33,29 @@ enum Commands {
         #[arg(short, long, default_value = "20")]
         limit: u32,
     },
+    /// Check local tool availability (no coordinator needed)
+    Check {
+        /// rsync binary path
+        #[arg(long, default_value = "rsync")]
+        rsync: String,
+        /// Coordinator address to check connectivity
+        #[arg(long)]
+        coordinator: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Check { rsync, coordinator } => {
+            run_local_checks(&rsync, coordinator.as_deref());
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let mut client = ControlServiceClient::connect(cli.addr).await?;
 
     match cli.command {
@@ -55,6 +73,20 @@ async fn main() -> Result<()> {
             println!("Agent connected: {}", resp.agent_connected);
             if let Some(hostname) = resp.agent_hostname {
                 println!("Agent hostname:  {hostname}");
+            }
+
+            if !resp.tools.is_empty() {
+                println!();
+                println!("Tools (coordinator):");
+                for tool in &resp.tools {
+                    let icon = if tool.available { "+" } else { "!" };
+                    let detail = if tool.available {
+                        tool.version.as_deref().unwrap_or("ok")
+                    } else {
+                        tool.error.as_deref().unwrap_or("unavailable")
+                    };
+                    println!("  [{icon}] {:<20} {detail}", tool.name);
+                }
             }
         }
         Commands::Migrate { target } => {
@@ -106,7 +138,55 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Check { .. } => unreachable!(),
     }
 
     Ok(())
+}
+
+fn run_local_checks(rsync_binary: &str, coordinator_addr: Option<&str>) {
+    use nomad_core::preflight;
+
+    println!("Local tool checks:");
+    println!();
+
+    let checks = if let Some(addr) = coordinator_addr {
+        preflight::agent_checks(rsync_binary, addr)
+    } else {
+        vec![
+            preflight::check_java(),
+            preflight::check_rsync(rsync_binary),
+            preflight::check_protoc(),
+        ]
+    };
+
+    let mut all_ok = true;
+    for tool in &checks {
+        let icon = if tool.available { "+" } else { "!" };
+        if !tool.available {
+            all_ok = false;
+        }
+
+        let detail = if tool.available {
+            tool.version.as_deref().unwrap_or("ok")
+        } else {
+            tool.error.as_deref().unwrap_or("unavailable")
+        };
+
+        let path_info = tool
+            .path
+            .as_ref()
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+
+        println!("  [{icon}] {:<20} {detail}{path_info}", tool.name);
+    }
+
+    println!();
+    if all_ok {
+        println!("All checks passed.");
+    } else {
+        println!("Some checks failed. Install missing tools before running.");
+        std::process::exit(1);
+    }
 }

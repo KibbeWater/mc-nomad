@@ -15,6 +15,16 @@ message GetStatusResponse {
     optional string agent_hostname = 4;
     ServerInfo active_server = 5;
     optional LinkSpeedResult last_link_speed = 6;
+    repeated ToolCheck tools = 7;
+}
+
+// Health check for a tool/dependency required by the system.
+message ToolCheck {
+    string name = 1;            // e.g. "java", "rsync", "velocity-plugin"
+    bool available = 2;
+    optional string version = 3;  // version string if available
+    optional string path = 4;     // resolved path to the binary
+    optional string error = 5;    // error message if not available
 }
 
 // === Migration ===

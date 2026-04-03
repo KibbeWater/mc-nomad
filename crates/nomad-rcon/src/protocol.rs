@@ -17,6 +17,8 @@ pub enum RconError {
     PacketTooLarge { size: usize },
     #[error("connection closed")]
     ConnectionClosed,
+    #[error("save-all timed out after {timeout_secs}s")]
+    SaveTimeout { timeout_secs: u64 },
 }
 
 #[derive(Debug)]

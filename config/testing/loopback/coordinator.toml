@@ -1,0 +1,45 @@
+# Loopback test: coordinator + agent on the same machine
+# Two separate MC server directories simulate two nodes.
+#
+# Prerequisites:
+#   mkdir -p test-env/homelab-server test-env/pc-server
+#   Copy a server.jar into both directories
+#   Accept the EULA in both (echo "eula=true" > eula.txt)
+#   Enable RCON in both server.properties:
+#     enable-rcon=true
+#     rcon.password=testing
+#     Homelab: rcon.port=25575, server-port=25566
+#     PC:      rcon.port=25576, server-port=25567
+
+[general]
+state_file = "test-env/state.json"
+
+[proxy]
+velocity_command_addr = "127.0.0.1:9802"
+
+[grpc]
+agent_listen = "127.0.0.1:9800"
+control_listen = "127.0.0.1:9801"
+
+[minecraft]
+server_dir = "test-env/homelab-server"
+start_command = "java -Xmx1G -jar server.jar --nogui"
+rcon_port = 25575
+rcon_password = "testing"
+save_timeout_secs = 30
+
+[agent]
+heartbeat_timeout_secs = 15
+
+[sync]
+rsync_binary = "rsync"
+periodic_sync_interval_secs = 120
+max_retries = 2
+exclude = ["*.log", "crash-reports/", "logs/"]
+
+[snapshots]
+enabled = false
+
+[logging]
+level = "debug"
+format = "pretty"

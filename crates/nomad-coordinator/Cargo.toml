@@ -24,3 +24,5 @@ chrono = { workspace = true }
 clap = { workspace = true }
 async-stream = { workspace = true }
 tokio-stream = { workspace = true }
+prost-types = { workspace = true }
+uuid = { workspace = true }

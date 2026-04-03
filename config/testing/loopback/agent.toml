@@ -1,0 +1,19 @@
+# Loopback test: agent running on the same machine as coordinator
+# Uses a separate MC server directory and RCON port.
+
+[general]
+coordinator_address = "127.0.0.1:9800"
+
+[minecraft]
+server_dir = "test-env/pc-server"
+start_command = "java -Xmx1G -jar server.jar --nogui"
+rcon_port = 25576
+rcon_password = "testing"
+save_timeout_secs = 30
+
+[sync]
+rsync_binary = "rsync"
+
+[logging]
+level = "debug"
+format = "pretty"
