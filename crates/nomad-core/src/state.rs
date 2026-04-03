@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemState {
+    #[default]
     HomelabActive,
     MigratingToPc,
     PcActive,
@@ -11,12 +12,6 @@ pub enum SystemState {
     /// Resolvable via re-sync, CLI reset, or agent reconnect.
     #[serde(alias = "degraded")]
     Unstable,
-}
-
-impl Default for SystemState {
-    fn default() -> Self {
-        Self::HomelabActive
-    }
 }
 
 #[derive(Debug, Clone)]
