@@ -150,13 +150,13 @@ async fn handle_agent_message(
         Some(agent_message::Payload::ServerReady(ready)) => {
             info!(port = ready.port, pid = ready.pid, "Agent reports server ready");
             if let Some(tx) = state.write().await.pending_server_ready.take() {
-                let _ = tx.send(ready.clone());
+                let _ = tx.send(*ready);
             }
         }
         Some(agent_message::Payload::ServerStopped(stopped)) => {
             info!(exit_code = stopped.exit_code, graceful = stopped.was_graceful, "Agent reports server stopped");
             if let Some(tx) = state.write().await.pending_server_stopped.take() {
-                let _ = tx.send(stopped.clone());
+                let _ = tx.send(*stopped);
             }
             let hostname = state.read().await.agent_hostname.clone().unwrap_or_default();
             registry.read().await.dispatch(&HookPoint::ServerStopped {

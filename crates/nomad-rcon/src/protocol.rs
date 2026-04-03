@@ -3,7 +3,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const RCON_LOGIN: i32 = 3;
 const RCON_COMMAND: i32 = 2;
-const RCON_RESPONSE: i32 = 0;
 
 #[derive(Debug, Error)]
 pub enum RconError {
@@ -83,10 +82,6 @@ impl RconPacket {
         let body = String::from_utf8_lossy(&body_buf).into_owned();
 
         Ok(Self { id, ptype, body })
-    }
-
-    pub fn is_auth_response(&self) -> bool {
-        self.ptype == RCON_RESPONSE || self.ptype == RCON_COMMAND
     }
 }
 

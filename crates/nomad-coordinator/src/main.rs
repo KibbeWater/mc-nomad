@@ -249,10 +249,7 @@ async fn heartbeat_monitor(
             if s.system_state != nomad_core::state::SystemState::PcActive {
                 continue;
             }
-            match s.last_heartbeat {
-                Some(last) if last.elapsed() > timeout => true,
-                _ => false,
-            }
+            matches!(s.last_heartbeat, Some(last) if last.elapsed() > timeout)
         };
 
         if should_failover {
