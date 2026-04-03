@@ -28,7 +28,6 @@ remote_server_dir = "/tmp/mc-nomad-test-pc"
 remote_host = ""
 periodic_sync_interval_secs = 9999
 max_retries = 1
-exclude = []
 
 [snapshots]
 enabled = false

@@ -4,6 +4,7 @@ use std::process::ExitStatus;
 
 use thiserror::Error;
 use tokio::process::Command;
+use nomad_core::config::ResolvedFilter;
 use tracing::{info, warn};
 
 #[derive(Debug, Error)]
@@ -27,7 +28,7 @@ pub struct SyncResult {
 pub struct RsyncRunner {
     pub rsync_binary: String,
     pub ssh_key: Option<PathBuf>,
-    pub exclude: Vec<String>,
+    pub filter: ResolvedFilter,
     pub max_retries: u32,
 }
 
@@ -36,7 +37,7 @@ impl RsyncRunner {
         Self {
             rsync_binary: rsync_binary.into(),
             ssh_key: None,
-            exclude: Vec::new(),
+            filter: ResolvedFilter::Exclude(Vec::new()),
             max_retries: 3,
         }
     }
@@ -70,8 +71,21 @@ impl RsyncRunner {
                     .arg(format!("ssh -i {} -o StrictHostKeyChecking=no", key.display()));
             }
 
-            for pattern in &self.exclude {
-                cmd.arg("--exclude").arg(pattern);
+            match &self.filter {
+                ResolvedFilter::Exclude(patterns) => {
+                    for pattern in patterns {
+                        cmd.arg("--exclude").arg(pattern);
+                    }
+                }
+                ResolvedFilter::Include(patterns) => {
+                    for pattern in patterns {
+                        cmd.arg("--include").arg(pattern);
+                    }
+                    // Allow rsync to descend into directories to find included files.
+                    cmd.arg("--include").arg("*/");
+                    // Exclude everything not explicitly included.
+                    cmd.arg("--exclude").arg("*");
+                }
             }
 
             cmd.arg(source).arg(destination);

@@ -803,12 +803,7 @@ pub fn build_rsync_runner(config: &CoordinatorConfig) -> RsyncRunner {
     let mut runner = RsyncRunner::new(&config.sync.rsync_binary);
     runner.ssh_key = config.sync.ssh_key.clone();
     runner.max_retries = config.sync.max_retries;
-    runner.exclude = config.sync.exclude.clone();
-    // session.lock is a runtime lock file held by the MC server process —
-    // it must never be synced (causes "resource busy" on Windows).
-    if !runner.exclude.iter().any(|e| e == "session.lock") {
-        runner.exclude.push("session.lock".to_string());
-    }
+    runner.filter = config.sync.resolve_filter();
     runner
 }
 

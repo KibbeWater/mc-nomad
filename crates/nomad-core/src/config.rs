@@ -53,6 +53,48 @@ pub struct AgentConfig {
     pub migration_warning_secs: u64,
 }
 
+/// Filter mode for sync file filtering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterMode {
+    /// Exclude matching patterns (blacklist). Everything else is synced.
+    Exclude,
+    /// Include only matching patterns (whitelist). Everything else is excluded.
+    Include,
+}
+
+/// Advanced sync filter configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncFilter {
+    pub mode: FilterMode,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+}
+
+/// Resolved filter ready to be applied to rsync commands.
+#[derive(Debug, Clone)]
+pub enum ResolvedFilter {
+    /// Exclude these patterns; sync everything else.
+    Exclude(Vec<String>),
+    /// Include only these patterns; exclude everything else.
+    Include(Vec<String>),
+}
+
+/// Returns the default set of server-specific files that should not be synced.
+pub fn default_server_excludes() -> Vec<String> {
+    [
+        "server.properties",
+        "eula.txt",
+        "session.lock",
+        "*.log",
+        "logs/",
+        "crash-reports/",
+    ]
+    .iter()
+    .map(|s| String::from(*s))
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
     pub rsync_binary: String,
@@ -70,8 +112,45 @@ pub struct SyncConfig {
     pub periodic_sync_interval_secs: u64,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    /// Legacy exclude patterns. Merged with defaults in exclude mode.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Advanced filter configuration. Overrides the default exclude/include behavior.
+    #[serde(default)]
+    pub filter: Option<SyncFilter>,
+    /// Set to true to disable the built-in default excludes (server.properties, etc.).
+    #[serde(default)]
+    pub no_default_excludes: bool,
+}
+
+impl SyncConfig {
+    /// Resolve the final filter to apply to rsync, combining defaults, legacy
+    /// excludes, and advanced filter config.
+    pub fn resolve_filter(&self) -> ResolvedFilter {
+        // Include (whitelist) mode: only sync the specified patterns.
+        if let Some(SyncFilter { mode: FilterMode::Include, patterns }) = &self.filter {
+            return ResolvedFilter::Include(patterns.clone());
+        }
+
+        // Exclude (blacklist) mode: merge defaults + legacy + advanced patterns.
+        let mut excludes = Vec::new();
+
+        if !self.no_default_excludes {
+            excludes.extend(default_server_excludes());
+        }
+
+        excludes.extend(self.exclude.clone());
+
+        if let Some(SyncFilter { mode: FilterMode::Exclude, patterns }) = &self.filter {
+            excludes.extend(patterns.clone());
+        }
+
+        // Deduplicate while preserving order.
+        let mut seen = std::collections::HashSet::new();
+        excludes.retain(|p| seen.insert(p.clone()));
+
+        ResolvedFilter::Exclude(excludes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,4 +250,112 @@ fn default_shutdown_timeout() -> u64 {
 }
 fn default_migration_warning() -> u64 {
     300
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_sync_config(
+        exclude: Vec<&str>,
+        filter: Option<SyncFilter>,
+        no_default_excludes: bool,
+    ) -> SyncConfig {
+        SyncConfig {
+            rsync_binary: "rsync".into(),
+            remote_server_dir: "/tmp".into(),
+            remote_host: String::new(),
+            ssh_key: None,
+            periodic_sync_interval_secs: 300,
+            max_retries: 3,
+            exclude: exclude.into_iter().map(String::from).collect(),
+            filter,
+            no_default_excludes,
+        }
+    }
+
+    #[test]
+    fn resolve_filter_defaults() {
+        let cfg = make_sync_config(vec![], None, false);
+        match cfg.resolve_filter() {
+            ResolvedFilter::Exclude(patterns) => {
+                assert!(patterns.contains(&"server.properties".into()));
+                assert!(patterns.contains(&"session.lock".into()));
+                assert!(patterns.contains(&"eula.txt".into()));
+                assert!(!patterns.contains(&"ops.json".into()));
+                assert_eq!(patterns.len(), default_server_excludes().len());
+            }
+            ResolvedFilter::Include(_) => panic!("expected Exclude"),
+        }
+    }
+
+    #[test]
+    fn resolve_filter_legacy_merge() {
+        let cfg = make_sync_config(vec!["my-file.txt"], None, false);
+        match cfg.resolve_filter() {
+            ResolvedFilter::Exclude(patterns) => {
+                assert!(patterns.contains(&"server.properties".into()));
+                assert!(patterns.contains(&"my-file.txt".into()));
+            }
+            ResolvedFilter::Include(_) => panic!("expected Exclude"),
+        }
+    }
+
+    #[test]
+    fn resolve_filter_no_defaults() {
+        let cfg = make_sync_config(vec!["only-this.txt"], None, true);
+        match cfg.resolve_filter() {
+            ResolvedFilter::Exclude(patterns) => {
+                assert!(!patterns.contains(&"server.properties".into()));
+                assert_eq!(patterns, vec!["only-this.txt"]);
+            }
+            ResolvedFilter::Include(_) => panic!("expected Exclude"),
+        }
+    }
+
+    #[test]
+    fn resolve_filter_include_mode() {
+        let filter = SyncFilter {
+            mode: FilterMode::Include,
+            patterns: vec!["world/".into(), "plugins/".into()],
+        };
+        let cfg = make_sync_config(vec![], Some(filter), false);
+        match cfg.resolve_filter() {
+            ResolvedFilter::Include(patterns) => {
+                assert_eq!(patterns, vec!["world/", "plugins/"]);
+            }
+            ResolvedFilter::Exclude(_) => panic!("expected Include"),
+        }
+    }
+
+    #[test]
+    fn resolve_filter_dedup() {
+        // "*.log" is in defaults and also in legacy — should appear only once.
+        let cfg = make_sync_config(vec!["*.log", "extra.txt"], None, false);
+        match cfg.resolve_filter() {
+            ResolvedFilter::Exclude(patterns) => {
+                let log_count = patterns.iter().filter(|p| *p == "*.log").count();
+                assert_eq!(log_count, 1);
+                assert!(patterns.contains(&"extra.txt".into()));
+            }
+            ResolvedFilter::Include(_) => panic!("expected Exclude"),
+        }
+    }
+
+    #[test]
+    fn resolve_filter_advanced_exclude_merge() {
+        let filter = SyncFilter {
+            mode: FilterMode::Exclude,
+            patterns: vec!["advanced-extra.yml".into()],
+        };
+        let cfg = make_sync_config(vec!["legacy.txt"], Some(filter), false);
+        match cfg.resolve_filter() {
+            ResolvedFilter::Exclude(patterns) => {
+                assert!(patterns.contains(&"server.properties".into()));
+                assert!(patterns.contains(&"legacy.txt".into()));
+                assert!(patterns.contains(&"advanced-extra.yml".into()));
+            }
+            ResolvedFilter::Include(_) => panic!("expected Exclude"),
+        }
+    }
 }

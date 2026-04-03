@@ -23,7 +23,21 @@ rsync_binary = "rsync"
 ssh_key = "/home/mc/.ssh/id_ed25519"
 periodic_sync_interval_secs = 300
 max_retries = 3
-exclude = ["*.log", "crash-reports/"]
+# Server-specific files (server.properties, ops.json, whitelist.json, etc.)
+# are excluded by default. Add extra excludes here:
+# exclude = ["my-custom-file.txt"]
+#
+# Advanced: override the filter mode.
+# [sync.filter]
+# mode = "exclude"          # blacklist (default) — patterns added to defaults
+# patterns = ["extra.yml"]
+#
+# [sync.filter]
+# mode = "include"          # whitelist — ONLY sync these patterns
+# patterns = ["world/", "world_nether/", "world_the_end/", "plugins/"]
+#
+# Disable built-in default excludes:
+# no_default_excludes = true
 
 [snapshots]
 enabled = true

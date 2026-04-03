@@ -35,7 +35,6 @@ remote_host = "192.168.1.50"                  # SSH host for rsync (IP, hostname
 ssh_key = "/home/mc/.ssh/id_ed25519"
 periodic_sync_interval_secs = 300
 max_retries = 3
-exclude = ["*.log", "crash-reports/", "logs/"]
 
 [snapshots]
 enabled = true
