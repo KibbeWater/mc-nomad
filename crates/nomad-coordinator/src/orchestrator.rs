@@ -671,7 +671,11 @@ pub async fn graceful_agent_shutdown(
 
     let config = state.read().await.config.clone();
 
-    // 3. Tell agent to stop MC (save + stop)
+    // 3. Set up ServerStopped listener BEFORE sending StopServer to avoid race
+    let (tx, rx) = tokio::sync::oneshot::channel::<ServerStopped>();
+    state.write().await.pending_server_stopped = Some(tx);
+
+    // 4. Tell agent to stop MC (save + stop)
     {
         let s = state.read().await;
         let stop_timeout_ms = (config.minecraft.save_timeout_secs + 15) * 1000;
@@ -687,9 +691,7 @@ pub async fn graceful_agent_shutdown(
         }
     }
 
-    // 4. Wait for ServerStopped
-    let (tx, rx) = tokio::sync::oneshot::channel::<ServerStopped>();
-    state.write().await.pending_server_stopped = Some(tx);
+    // 5. Wait for ServerStopped
     match tokio::time::timeout(Duration::from_secs(120), rx).await {
         Ok(Ok(stopped)) => {
             info!(exit_code = stopped.exit_code, graceful = stopped.was_graceful, "Agent MC server stopped");
@@ -698,7 +700,7 @@ pub async fn graceful_agent_shutdown(
         Err(_) => warn!("Timed out waiting for agent MC to stop"),
     }
 
-    // 5. Rsync PC → homelab
+    // 6. Rsync PC → homelab
     let rsync_runner = build_rsync_runner(&config);
     let source = remote_rsync_path(&config);
     let dest = local_rsync_path(&config);
@@ -726,10 +728,10 @@ pub async fn graceful_agent_shutdown(
     };
 
     if sync_ok {
-        // 6. Recover homelab
+        // 7. Recover homelab
         ensure_homelab_running(state, registry).await;
 
-        // 7. Transition to HomelabActive
+        // 8. Transition to HomelabActive
         let reg = registry.read().await;
         let mut s = state.write().await;
         if let Err(e) = s.transition(&Trigger::Reset, &reg).await {

@@ -154,9 +154,76 @@ async fn main() -> Result<()> {
     tokio::select! {
         r = agent_server => { r??; }
         r = control_server => { r??; }
+        _ = wait_for_shutdown_signal() => {
+            info!("Shutdown signal received — stopping coordinator");
+        }
     }
 
+    // Graceful shutdown: save and stop homelab MC if running
+    {
+        let s = shared_state.read().await;
+        let homelab_mc = s.homelab_mc.clone();
+        let rcon_port = s.config.minecraft.rcon_port;
+        let rcon_password = s.config.minecraft.rcon_password.clone();
+        let save_timeout = s.config.minecraft.save_timeout_secs;
+        drop(s);
+
+        let mut mc = homelab_mc.lock().await;
+        if mc.is_running() {
+            info!("Saving and stopping homelab MC server...");
+
+            // Try RCON save-all + stop first
+            let rcon_addr: SocketAddr = ([127, 0, 0, 1], rcon_port).into();
+            let rcon_ok = match nomad_rcon::RconClient::connect(rcon_addr, &rcon_password).await {
+                Ok(mut rcon) => {
+                    let _ = rcon.command("save-all flush").await;
+                    info!("Sent save-all flush via RCON, waiting for save...");
+                    tokio::time::sleep(Duration::from_secs(save_timeout.min(30))).await;
+                    let _ = rcon.command("stop").await;
+                    true
+                }
+                Err(e) => {
+                    warn!(error = %e, "RCON unavailable, falling back to stdin");
+                    false
+                }
+            };
+
+            if !rcon_ok {
+                let _ = mc.send_command("save-all").await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = mc.send_command("stop").await;
+            }
+
+            // Wait for the MC process to exit
+            match mc.stop(Duration::from_secs(30)).await {
+                Ok(_) => info!("Homelab MC server stopped"),
+                Err(e) => warn!(error = %e, "Error stopping homelab MC"),
+            }
+        }
+    }
+
+    info!("Coordinator shutdown complete");
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to register ctrl-c handler");
+    }
 }
 
 async fn heartbeat_monitor(

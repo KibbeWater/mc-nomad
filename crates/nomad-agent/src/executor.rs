@@ -112,7 +112,14 @@ impl Executor {
                     let _ = rcon.command("stop").await;
                 }
                 Err(e) => {
-                    warn!(error = %e, "RCON connection failed, falling back to process kill");
+                    warn!(error = %e, "RCON connection failed, falling back to stdin commands");
+                    if self.process_manager.is_running() {
+                        info!("Sending save-all via stdin");
+                        let _ = self.process_manager.send_command("save-all").await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        info!("Sending stop via stdin");
+                        let _ = self.process_manager.send_command("stop").await;
+                    }
                 }
             }
         }
