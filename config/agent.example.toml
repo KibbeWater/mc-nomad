@@ -1,5 +1,6 @@
 [general]
 coordinator_address = "homelab.local:9800"
+# shutdown_timeout_secs = 30  # total time budget (seconds) for graceful shutdown
 
 [minecraft]
 server_dir = "C:\\Minecraft\\server"

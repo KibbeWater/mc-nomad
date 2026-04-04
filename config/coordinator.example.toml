@@ -18,9 +18,12 @@ save_timeout_secs = 60    # max seconds to wait for save-all flush
 
 [agent]
 heartbeat_timeout_secs = 15
+# migration_warning_secs = 300  # seconds to warn players before migration begins
 
 [sync]
 rsync_binary = "rsync"
+remote_server_dir = "/opt/minecraft/server"   # MC server directory on the remote PC
+remote_host = "user@192.168.1.50"             # SSH host for rsync (IP, hostname, or user@host)
 ssh_key = "/home/mc/.ssh/id_ed25519"
 periodic_sync_interval_secs = 300
 max_retries = 3

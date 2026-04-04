@@ -95,6 +95,7 @@ rcon_password = "changeme"
 
 [agent]
 heartbeat_timeout_secs = 15
+migration_warning_secs = 300    # seconds to warn players before migration
 
 [sync]
 rsync_binary = "rsync"
@@ -110,6 +111,7 @@ max_retries = 3
 ```toml
 [general]
 coordinator_address = "homelab.local:9800"
+# shutdown_timeout_secs = 30  # time budget for graceful shutdown
 
 [minecraft]
 server_dir = "C:\\Minecraft\\server"
