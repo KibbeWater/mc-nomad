@@ -6,7 +6,7 @@ use nomad_proto::nomad::v1::control_service_client::ControlServiceClient;
 use nomad_proto::nomad::v1::*;
 
 #[derive(Parser)]
-#[command(name = "nomad-cli", about = "mc-nomad command-line interface")]
+#[command(name = "nomad-cli", about = "mc-nomad command-line interface", arg_required_else_help = true)]
 struct Cli {
     /// Coordinator control address
     #[arg(short, long, default_value = "http://127.0.0.1:9801")]

@@ -115,6 +115,16 @@ pub fn coordinator_checks(
     ]
 }
 
+/// Run coordinator checks excluding RCON (for when MC is running on the agent).
+pub fn coordinator_base_checks(rsync_binary: &str, velocity_addr: &str) -> Vec<ToolCheck> {
+    vec![
+        check_java(),
+        check_rsync(rsync_binary),
+        check_protoc(),
+        check_tcp_port("velocity-plugin", velocity_addr),
+    ]
+}
+
 /// Run all checks relevant to the agent node.
 pub fn agent_checks(rsync_binary: &str, coordinator_addr: &str) -> Vec<ToolCheck> {
     vec![
