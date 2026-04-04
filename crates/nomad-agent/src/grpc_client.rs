@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, Mutex};
 use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
@@ -13,16 +14,108 @@ use nomad_proto::nomad::v1::*;
 
 use crate::executor::Executor;
 
+// ---------------------------------------------------------------------------
+// Exponential backoff
+// ---------------------------------------------------------------------------
+
+struct ExponentialBackoff {
+    current: Duration,
+    initial: Duration,
+    max: Duration,
+}
+
+impl ExponentialBackoff {
+    fn new() -> Self {
+        Self {
+            current: Duration::from_secs(1),
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.current;
+        self.current = (self.current * 2).min(self.max);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.current = self.initial;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session outcome
+// ---------------------------------------------------------------------------
+
+enum SessionOutcome {
+    Shutdown,
+    Disconnected(String),
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point — reconnect loop
+// ---------------------------------------------------------------------------
+
 pub async fn run_agent_loop(
     coordinator_addr: &str,
     config: &AgentNodeConfig,
-    shutdown_rx: oneshot::Receiver<()>,
+    shutdown: CancellationToken,
+    executor: Arc<Mutex<Executor>>,
 ) -> Result<()> {
-    info!(addr = coordinator_addr, "Connecting to coordinator");
+    let mut backoff = ExponentialBackoff::new();
 
-    let mut client = AgentServiceClient::connect(coordinator_addr.to_string()).await?;
+    loop {
+        info!(addr = coordinator_addr, "Connecting to coordinator");
 
-    let executor = Arc::new(Mutex::new(Executor::new(config)));
+        // Phase 1: connect with retry + backoff
+        let client = loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                result = AgentServiceClient::connect(coordinator_addr.to_string()) => {
+                    match result {
+                        Ok(c) => break c,
+                        Err(e) => {
+                            let delay = backoff.next_delay();
+                            warn!(
+                                error = %e,
+                                retry_in_secs = delay.as_secs(),
+                                "Failed to connect to coordinator, retrying"
+                            );
+                            tokio::select! {
+                                _ = shutdown.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(delay) => continue,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        backoff.reset();
+        info!("Connected to coordinator");
+
+        // Phase 2: run session
+        match run_session(client, &executor, &shutdown, config).await {
+            SessionOutcome::Shutdown => return Ok(()),
+            SessionOutcome::Disconnected(reason) => {
+                warn!(reason = %reason, "Session ended, will reconnect");
+                continue;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single session: hello → heartbeat → command loop
+// ---------------------------------------------------------------------------
+
+async fn run_session(
+    mut client: AgentServiceClient<tonic::transport::Channel>,
+    executor: &Arc<Mutex<Executor>>,
+    shutdown: &CancellationToken,
+    config: &AgentNodeConfig,
+) -> SessionOutcome {
     let (tx, rx) = mpsc::channel::<AgentMessage>(32);
 
     // Send Hello message
@@ -34,10 +127,12 @@ pub async fn run_agent_loop(
             capabilities: vec!["rsync".to_string(), "rcon".to_string()],
         })),
     };
-    tx.send(hello).await?;
+    if tx.send(hello).await.is_err() {
+        return SessionOutcome::Disconnected("channel closed before Hello".to_string());
+    }
 
-    // Start heartbeat task (with a cancel handle so we can stop it during shutdown)
-    let heartbeat_cancel = tokio_util::sync::CancellationToken::new();
+    // Start heartbeat task (cancelled when this session ends)
+    let heartbeat_cancel = CancellationToken::new();
     let heartbeat_tx = tx.clone();
     let heartbeat_executor = executor.clone();
     let heartbeat_token = heartbeat_cancel.clone();
@@ -84,30 +179,42 @@ pub async fn run_agent_loop(
 
     // Open bidirectional channel
     let outbound = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let response = client.channel(Request::new(outbound)).await?;
+    let response = match client.channel(Request::new(outbound)).await {
+        Ok(r) => r,
+        Err(e) => {
+            heartbeat_cancel.cancel();
+            return SessionOutcome::Disconnected(format!("failed to open channel: {e}"));
+        }
+    };
     let mut inbound = response.into_inner();
 
     info!("Connected to coordinator, processing commands");
 
     // Main loop: process commands OR handle shutdown signal
-    tokio::select! {
-        _ = process_commands(&mut inbound, &executor, &tx) => {
-            warn!("Connection to coordinator lost");
+    let outcome = tokio::select! {
+        _ = process_commands(&mut inbound, executor, &tx) => {
+            SessionOutcome::Disconnected("connection to coordinator lost".to_string())
         }
-        _ = shutdown_rx => {
+        _ = shutdown.cancelled() => {
             info!("Shutdown signal received, starting graceful shutdown...");
             heartbeat_cancel.cancel();
             graceful_shutdown(
                 &mut inbound,
-                &executor,
+                executor,
                 &tx,
                 config.general.shutdown_timeout_secs,
             ).await;
+            SessionOutcome::Shutdown
         }
-    }
+    };
 
-    Ok(())
+    heartbeat_cancel.cancel();
+    outcome
 }
+
+// ---------------------------------------------------------------------------
+// Command processing loop
+// ---------------------------------------------------------------------------
 
 /// Normal command processing loop — returns when the inbound stream ends.
 async fn process_commands(
@@ -150,10 +257,9 @@ async fn graceful_shutdown(
     info!(time_budget_secs = timeout_secs, "Sent ShuttingDown to coordinator");
 
     // 2. Stop MC server if running (save + graceful stop)
-    let server_was_running;
     {
         let mut ex = executor.lock().await;
-        server_was_running = ex.is_running();
+        let server_was_running = ex.is_running();
         if server_was_running {
             let stop_budget_ms = deadline
                 .saturating_sub(started.elapsed())

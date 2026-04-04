@@ -1,17 +1,18 @@
-use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-/// Register OS-level shutdown hooks and return a receiver that fires on shutdown.
-pub fn register_shutdown_hook() -> oneshot::Receiver<()> {
-    let (tx, rx) = oneshot::channel();
+/// Register OS-level shutdown hooks and return a token that is cancelled on shutdown.
+pub fn register_shutdown_hook() -> CancellationToken {
+    let token = CancellationToken::new();
+    let t = token.clone();
 
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         info!("OS shutdown signal received");
-        let _ = tx.send(());
+        t.cancel();
     });
 
-    rx
+    token
 }
 
 async fn wait_for_shutdown_signal() {
