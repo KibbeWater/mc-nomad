@@ -1,12 +1,16 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
+use tokio::sync::Mutex;
 use tracing::info;
 
 mod executor;
 mod grpc_client;
 mod shutdown;
+
+use executor::Executor;
 
 #[derive(Parser)]
 #[command(name = "nomad-agent", about = "mc-nomad agent service")]
@@ -37,11 +41,14 @@ async fn main() -> Result<()> {
     );
 
     // Set up OS shutdown hook
-    let shutdown_rx = shutdown::register_shutdown_hook();
+    let shutdown_token = shutdown::register_shutdown_hook();
 
-    // Connect to coordinator — shutdown signal is handled inside the loop
+    // Create executor once so MC server state persists across reconnections
+    let executor = Arc::new(Mutex::new(Executor::new(&config)));
+
+    // Connect to coordinator with automatic reconnection
     let coordinator_addr = format!("http://{}", config.general.coordinator_address);
-    grpc_client::run_agent_loop(&coordinator_addr, &config, shutdown_rx).await?;
+    grpc_client::run_agent_loop(&coordinator_addr, &config, shutdown_token, executor).await?;
 
     info!("Agent shutdown complete");
     Ok(())
