@@ -67,7 +67,7 @@ async fn slp_handshake(addr: SocketAddr) -> std::io::Result<bool> {
     Ok(json_len > 0)
 }
 
-fn write_varint(buf: &mut Vec<u8>, mut value: i32) {
+pub(crate) fn write_varint(buf: &mut Vec<u8>, mut value: i32) {
     loop {
         let mut byte = (value & 0x7F) as u8;
         value = ((value as u32) >> 7) as i32;
@@ -81,7 +81,7 @@ fn write_varint(buf: &mut Vec<u8>, mut value: i32) {
     }
 }
 
-async fn read_varint<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io::Result<i32> {
+pub(crate) async fn read_varint<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io::Result<i32> {
     let mut result: i32 = 0;
     let mut shift = 0;
     loop {
@@ -99,4 +99,83 @@ async fn read_varint<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io::Result
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn write_varint_zero() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 0);
+        assert_eq!(buf, vec![0x00]);
+    }
+
+    #[test]
+    fn write_varint_single_byte() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 1);
+        assert_eq!(buf, vec![0x01]);
+
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 127);
+        assert_eq!(buf, vec![0x7F]);
+    }
+
+    #[test]
+    fn write_varint_two_bytes() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 128);
+        assert_eq!(buf, vec![0x80, 0x01]);
+
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 300);
+        assert_eq!(buf, vec![0xAC, 0x02]);
+    }
+
+    #[test]
+    fn write_varint_negative_one() {
+        // Protocol version -1 is used for SLP
+        let mut buf = Vec::new();
+        write_varint(&mut buf, -1);
+        assert_eq!(buf.len(), 5); // -1 as unsigned is large, needs 5 bytes
+    }
+
+    #[tokio::test]
+    async fn read_varint_single_byte() {
+        let data = vec![0x01u8];
+        let mut cursor = Cursor::new(data);
+        let result = read_varint(&mut cursor).await.unwrap();
+        assert_eq!(result, 1);
+    }
+
+    #[tokio::test]
+    async fn read_varint_multi_byte() {
+        let data = vec![0xAC, 0x02];
+        let mut cursor = Cursor::new(data);
+        let result = read_varint(&mut cursor).await.unwrap();
+        assert_eq!(result, 300);
+    }
+
+    #[tokio::test]
+    async fn write_read_varint_roundtrip() {
+        for value in [0, 1, 127, 128, 255, 300, 16383, 16384, 25565] {
+            let mut buf = Vec::new();
+            write_varint(&mut buf, value);
+            let mut cursor = Cursor::new(buf);
+            let decoded = read_varint(&mut cursor).await.unwrap();
+            assert_eq!(decoded, value, "Roundtrip failed for {value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_varint_too_long() {
+        // 5 bytes all with continuation bit set = too long
+        let data = vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+        let mut cursor = Cursor::new(data);
+        let result = read_varint(&mut cursor).await;
+        assert!(result.is_err());
+    }
 }

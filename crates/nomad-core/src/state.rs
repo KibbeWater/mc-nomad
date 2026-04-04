@@ -182,4 +182,60 @@ mod tests {
         let state: SystemState = serde_json::from_str(json).unwrap();
         assert_eq!(state, SystemState::Unstable);
     }
+
+    #[test]
+    fn display_format() {
+        assert_eq!(SystemState::HomelabActive.to_string(), "HOMELAB_ACTIVE");
+        assert_eq!(SystemState::MigratingToPc.to_string(), "MIGRATING_TO_PC");
+        assert_eq!(SystemState::PcActive.to_string(), "PC_ACTIVE");
+        assert_eq!(SystemState::MigratingToHomelab.to_string(), "MIGRATING_TO_HOMELAB");
+        assert_eq!(SystemState::Unstable.to_string(), "UNSTABLE");
+    }
+
+    #[test]
+    fn is_migrating_variants() {
+        assert!(!SystemState::HomelabActive.is_migrating());
+        assert!(SystemState::MigratingToPc.is_migrating());
+        assert!(!SystemState::PcActive.is_migrating());
+        assert!(SystemState::MigratingToHomelab.is_migrating());
+        assert!(!SystemState::Unstable.is_migrating());
+    }
+
+    #[test]
+    fn is_stable_variants() {
+        assert!(SystemState::HomelabActive.is_stable());
+        assert!(!SystemState::MigratingToPc.is_stable());
+        assert!(SystemState::PcActive.is_stable());
+        assert!(!SystemState::MigratingToHomelab.is_stable());
+        assert!(!SystemState::Unstable.is_stable());
+    }
+
+    #[test]
+    fn active_node_mapping() {
+        assert_eq!(SystemState::HomelabActive.active_node(), Some("homelab"));
+        assert_eq!(SystemState::MigratingToPc.active_node(), None);
+        assert_eq!(SystemState::PcActive.active_node(), Some("pc"));
+        assert_eq!(SystemState::MigratingToHomelab.active_node(), None);
+        assert_eq!(SystemState::Unstable.active_node(), Some("homelab"));
+    }
+
+    #[test]
+    fn serde_roundtrip_all_variants() {
+        for state in [
+            SystemState::HomelabActive,
+            SystemState::MigratingToPc,
+            SystemState::PcActive,
+            SystemState::MigratingToHomelab,
+            SystemState::Unstable,
+        ] {
+            let json = serde_json::to_string(&state).unwrap();
+            let deserialized: SystemState = serde_json::from_str(&json).unwrap();
+            assert_eq!(state, deserialized);
+        }
+    }
+
+    #[test]
+    fn default_is_homelab_active() {
+        assert_eq!(SystemState::default(), SystemState::HomelabActive);
+    }
 }

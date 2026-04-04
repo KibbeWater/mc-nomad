@@ -349,6 +349,48 @@ mod tests {
     }
 
     #[test]
+    fn default_values() {
+        assert_eq!(super::default_periodic_sync_interval(), 300);
+        assert_eq!(super::default_max_retries(), 3);
+        assert_eq!(super::default_retention_count(), 3);
+        assert_eq!(super::default_log_level(), "info");
+        assert_eq!(super::default_log_format(), "pretty");
+        assert_eq!(super::default_server_port(), 25565);
+        assert_eq!(super::default_save_timeout(), 60);
+        assert_eq!(super::default_rsync_binary(), "rsync");
+        assert_eq!(super::default_shutdown_timeout(), 30);
+        assert_eq!(super::default_migration_warning(), 300);
+    }
+
+    #[test]
+    fn snapshot_config_default() {
+        let cfg = SnapshotConfig::default();
+        assert!(!cfg.enabled);
+        assert!(cfg.directory.is_none());
+        assert_eq!(cfg.retention_count, 3);
+    }
+
+    #[test]
+    fn logging_config_default() {
+        let cfg = LoggingConfig::default();
+        assert_eq!(cfg.level, "info");
+        assert_eq!(cfg.format, "pretty");
+        assert!(cfg.seq.is_none());
+    }
+
+    #[test]
+    fn default_server_excludes_content() {
+        let excludes = super::default_server_excludes();
+        assert!(excludes.contains(&"server.properties".to_string()));
+        assert!(excludes.contains(&"eula.txt".to_string()));
+        assert!(excludes.contains(&"session.lock".to_string()));
+        assert!(excludes.contains(&"*.log".to_string()));
+        assert!(excludes.contains(&"logs/".to_string()));
+        assert!(excludes.contains(&"crash-reports/".to_string()));
+        assert_eq!(excludes.len(), 6);
+    }
+
+    #[test]
     fn resolve_filter_advanced_exclude_merge() {
         let filter = SyncFilter {
             mode: FilterMode::Exclude,

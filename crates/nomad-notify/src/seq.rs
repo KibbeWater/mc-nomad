@@ -88,3 +88,51 @@ impl ClevEvent {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clev_event_new() {
+        let event = ClevEvent::new("Test message {Property}", "Information");
+        assert_eq!(event.message_template, "Test message {Property}");
+        assert_eq!(event.level, "Information");
+        assert!(event.properties.is_empty());
+        assert!(!event.timestamp.is_empty());
+    }
+
+    #[test]
+    fn clev_event_with_property() {
+        let event = ClevEvent::new("Test", "Info")
+            .with_property("key1", "value1")
+            .with_property("key2", serde_json::Value::from(42));
+        assert_eq!(event.properties.len(), 2);
+        assert_eq!(event.properties["key1"], serde_json::Value::from("value1"));
+        assert_eq!(event.properties["key2"], serde_json::Value::from(42));
+    }
+
+    #[test]
+    fn clev_event_serialization() {
+        let event = ClevEvent::new("Hello {Name}", "Warning")
+            .with_property("Name", "World");
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains(r#""@t":"#));
+        assert!(json.contains(r#""@mt":"Hello {Name}""#));
+        assert!(json.contains(r#""@l":"Warning""#));
+        assert!(json.contains(r#""Name":"World""#));
+    }
+
+    #[test]
+    fn seq_client_new() {
+        let client = SeqClient::new("http://localhost:5341", Some("api-key".to_string()));
+        assert_eq!(client.endpoint, "http://localhost:5341");
+        assert_eq!(client.api_key.as_deref(), Some("api-key"));
+    }
+
+    #[test]
+    fn seq_client_no_api_key() {
+        let client = SeqClient::new("http://localhost:5341", None);
+        assert!(client.api_key.is_none());
+    }
+}

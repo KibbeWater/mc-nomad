@@ -166,3 +166,76 @@ where
         tracing::info!(target: "mc_server", "[MC] {}", line);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_manager_new() {
+        let mgr = McProcessManager::new(PathBuf::from("/tmp/server"), "java -jar server.jar".to_string());
+        assert_eq!(mgr.server_dir, PathBuf::from("/tmp/server"));
+        assert_eq!(mgr.start_command, "java -jar server.jar");
+        assert!(mgr.child.is_none());
+        assert!(mgr.stdin.is_none());
+    }
+
+    #[test]
+    fn is_running_no_child() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "echo hello".to_string());
+        assert!(!mgr.is_running());
+    }
+
+    #[test]
+    fn pid_no_child() {
+        let mgr = McProcessManager::new(PathBuf::from("/tmp"), "echo hello".to_string());
+        assert!(mgr.pid().is_none());
+    }
+
+    #[tokio::test]
+    async fn send_command_not_running() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "echo hello".to_string());
+        let result = mgr.send_command("test").await;
+        assert!(matches!(result, Err(ProcessError::NotRunning)));
+    }
+
+    #[tokio::test]
+    async fn stop_not_running() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "echo hello".to_string());
+        let result = mgr.stop(std::time::Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(ProcessError::NotRunning)));
+    }
+
+    #[tokio::test]
+    async fn wait_not_running() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "echo hello".to_string());
+        let result = mgr.wait().await;
+        assert!(matches!(result, Err(ProcessError::NotRunning)));
+    }
+
+    #[tokio::test]
+    async fn start_and_wait() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "echo hello".to_string());
+        let pid = mgr.start().await.unwrap();
+        assert!(pid > 0);
+        let code = mgr.wait().await.unwrap();
+        assert_eq!(code, 0);
+        assert!(!mgr.is_running());
+    }
+
+    #[tokio::test]
+    async fn start_already_running() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "sleep 10".to_string());
+        mgr.start().await.unwrap();
+        let result = mgr.start().await;
+        assert!(matches!(result, Err(ProcessError::AlreadyRunning(_))));
+        // Cleanup
+        mgr.stop(std::time::Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[test]
+    fn invalid_command() {
+        let mgr = McProcessManager::new(PathBuf::from("/tmp"), "".to_string());
+        assert_eq!(mgr.start_command, "");
+    }
+}

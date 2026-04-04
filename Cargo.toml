@@ -64,6 +64,12 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v4", "serde"] }
 hostname = "0.4"
 
+# Testing
+tempfile = "3"
+mockall = "0.13"
+wiremock = "0.6"
+tokio-test = "0.4"
+
 # Internal crates
 nomad-proto = { path = "crates/nomad-proto" }
 nomad-core = { path = "crates/nomad-core" }

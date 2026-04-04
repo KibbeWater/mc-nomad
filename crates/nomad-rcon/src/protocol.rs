@@ -104,4 +104,86 @@ mod tests {
         assert_eq!(decoded.ptype, RCON_COMMAND);
         assert_eq!(decoded.body, "list");
     }
+
+    #[tokio::test]
+    async fn roundtrip_login_packet() {
+        let packet = RconPacket::login(1, "my_password");
+
+        let mut buf = Vec::new();
+        packet.write_to(&mut buf).await.unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let decoded = RconPacket::read_from(&mut cursor).await.unwrap();
+
+        assert_eq!(decoded.id, 1);
+        assert_eq!(decoded.ptype, RCON_LOGIN);
+        assert_eq!(decoded.body, "my_password");
+    }
+
+    #[tokio::test]
+    async fn empty_body_packet() {
+        let packet = RconPacket::command(10, "");
+
+        let mut buf = Vec::new();
+        packet.write_to(&mut buf).await.unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let decoded = RconPacket::read_from(&mut cursor).await.unwrap();
+
+        assert_eq!(decoded.id, 10);
+        assert_eq!(decoded.body, "");
+    }
+
+    #[tokio::test]
+    async fn large_body_packet() {
+        let body = "A".repeat(4000);
+        let packet = RconPacket::command(99, &body);
+
+        let mut buf = Vec::new();
+        packet.write_to(&mut buf).await.unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let decoded = RconPacket::read_from(&mut cursor).await.unwrap();
+
+        assert_eq!(decoded.id, 99);
+        assert_eq!(decoded.body, body);
+    }
+
+    #[tokio::test]
+    async fn packet_too_large_error() {
+        // Craft a buffer with size field > 4096
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&5000i32.to_le_bytes()); // size = 5000
+        buf.extend_from_slice(&1i32.to_le_bytes());    // id
+        buf.extend_from_slice(&2i32.to_le_bytes());    // type
+        buf.extend(vec![0u8; 5000 - 8]);               // body + padding
+
+        let mut cursor = Cursor::new(buf);
+        let result = RconPacket::read_from(&mut cursor).await;
+        assert!(matches!(result, Err(RconError::PacketTooLarge { size: 5000 })));
+    }
+
+    #[tokio::test]
+    async fn connection_closed_on_small_size() {
+        // Craft a buffer with size < 10
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&5i32.to_le_bytes()); // size = 5
+
+        let mut cursor = Cursor::new(buf);
+        let result = RconPacket::read_from(&mut cursor).await;
+        assert!(matches!(result, Err(RconError::ConnectionClosed)));
+    }
+
+    #[test]
+    fn packet_constructors() {
+        let login = RconPacket::login(1, "pass");
+        assert_eq!(login.ptype, RCON_LOGIN);
+        assert_eq!(login.id, 1);
+        assert_eq!(login.body, "pass");
+
+        let cmd = RconPacket::command(2, "list");
+        assert_eq!(cmd.ptype, RCON_COMMAND);
+        assert_eq!(cmd.id, 2);
+        assert_eq!(cmd.body, "list");
+    }
 }
