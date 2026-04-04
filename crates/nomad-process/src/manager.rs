@@ -233,9 +233,10 @@ mod tests {
         mgr.stop(std::time::Duration::from_secs(1)).await.unwrap();
     }
 
-    #[test]
-    fn invalid_command() {
-        let mgr = McProcessManager::new(PathBuf::from("/tmp"), "".to_string());
-        assert_eq!(mgr.start_command, "");
+    #[tokio::test]
+    async fn start_empty_command_returns_invalid() {
+        let mut mgr = McProcessManager::new(PathBuf::from("/tmp"), "".to_string());
+        let result = mgr.start().await;
+        assert!(matches!(result, Err(ProcessError::InvalidCommand)));
     }
 }
