@@ -75,24 +75,97 @@ async fn main() -> Result<()> {
                 .map(|s| format!("{s:?}"))
                 .unwrap_or_else(|_| "UNKNOWN".to_string());
 
-            println!("State:           {state}");
-            println!("Agent connected: {}", resp.agent_connected);
-            if let Some(hostname) = resp.agent_hostname {
-                println!("Agent hostname:  {hostname}");
+            // -- System --
+            print_section("System");
+            print_field("State", &state);
+            if let Some(ref ts) = resp.state_since {
+                print_field("State duration", &format_duration_since(ts));
+            }
+            if let Some(ref backend) = resp.active_backend {
+                print_field("Active backend", backend);
             }
 
+            // -- Minecraft Server --
+            if let Some(ref server) = resp.active_server {
+                print_section("Minecraft Server");
+                let status = McServerStatus::try_from(server.status)
+                    .map(|s| format!("{s:?}"))
+                    .unwrap_or_else(|_| "Unknown".to_string());
+                print_field("Status", &status);
+                if let Some(count) = resp.proxy_player_count {
+                    if let Some(max) = server.max_players {
+                        print_field("Players", &format!("{count} / {max}"));
+                    } else {
+                        print_field("Players", &count.to_string());
+                    }
+                } else if let Some(count) = server.player_count {
+                    if let Some(max) = server.max_players {
+                        print_field("Players", &format!("{count} / {max}"));
+                    } else {
+                        print_field("Players", &count.to_string());
+                    }
+                }
+                if let Some(pid) = server.pid {
+                    print_field("Server PID", &pid.to_string());
+                }
+                if let Some(port) = server.port {
+                    print_field("Server port", &port.to_string());
+                }
+            }
+
+            // -- Agent --
+            print_section("Agent");
+            print_field("Connected", if resp.agent_connected { "yes" } else { "no" });
+            if let Some(ref hostname) = resp.agent_hostname {
+                print_field("Hostname", hostname);
+            }
+            if let Some(ref version) = resp.agent_version {
+                print_field("Version", version);
+            }
+            if let Some(ref os) = resp.agent_os {
+                print_field("OS", os);
+            }
+            if let Some(ms) = resp.last_heartbeat_ms {
+                print_field("Last heartbeat", &format_ms_ago(ms));
+            }
+
+            // -- Network --
+            if let Some(ref speed) = resp.last_link_speed {
+                print_section("Network");
+                let latency_ms = speed.latency_us as f64 / 1000.0;
+                print_field("Latency", &format!("{latency_ms:.1} ms"));
+                let bw_mbps = speed.bandwidth_bytes_per_sec as f64 / (1024.0 * 1024.0);
+                print_field("Bandwidth", &format!("{bw_mbps:.1} MB/s"));
+                if let Some(ref ts) = speed.measured_at {
+                    print_field("Measured", &format!("{} ago", format_duration_since(ts)));
+                }
+            }
+
+            // -- Proxy --
+            if resp.proxy_status.is_some() || resp.proxy_player_count.is_some() {
+                print_section("Proxy");
+                if let Some(ref status) = resp.proxy_status {
+                    print_field("Status", status);
+                }
+                if let Some(count) = resp.proxy_player_count {
+                    print_field("Player count", &count.to_string());
+                }
+            }
+
+            // -- Sync --
+            print_section("Sync");
             if let Some(ref sync_time) = resp.last_sync_time {
-                println!("Last sync:       {sync_time}");
+                print_field("Last sync", sync_time);
             } else {
-                println!("Last sync:       never");
+                print_field("Last sync", "never");
             }
             if let Some(ref sync_error) = resp.sync_error {
-                println!("Sync error:      {sync_error}");
+                print_field("Sync error", sync_error);
             }
 
+            // -- Tools --
             if !resp.tools.is_empty() {
-                println!();
-                println!("Tools (coordinator):");
+                print_section("Tools (coordinator)");
                 for tool in &resp.tools {
                     let icon = if tool.available { "+" } else { "!" };
                     let detail = if tool.available {
@@ -155,6 +228,48 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_section(name: &str) {
+    println!();
+    println!("── {name} {}", "─".repeat(49usize.saturating_sub(name.len() + 4)));
+}
+
+fn print_field(label: &str, value: &str) {
+    println!("  {:<17} {value}", format!("{label}:"));
+}
+
+fn format_duration_since(ts: &prost_types::Timestamp) -> String {
+    let now = std::time::SystemTime::now();
+    let then = std::time::SystemTime::try_from(*ts).unwrap_or(now);
+    let elapsed = now.duration_since(then).unwrap_or_default();
+    let total_secs = elapsed.as_secs();
+
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    } else if total_secs < 86400 {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        let secs = total_secs % 60;
+        format!("{hours}h {mins}m {secs}s")
+    } else {
+        let days = total_secs / 86400;
+        let hours = (total_secs % 86400) / 3600;
+        format!("{days}d {hours}h")
+    }
+}
+
+fn format_ms_ago(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms ago")
+    } else {
+        let secs = ms / 1000;
+        format!("{secs}s ago")
+    }
 }
 
 fn run_local_checks(rsync_binary: &str, coordinator_addr: Option<&str>) {

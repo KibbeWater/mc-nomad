@@ -66,6 +66,19 @@ pub struct CoordinatorState {
 
     /// Event history ring buffer.
     pub events: std::collections::VecDeque<Event>,
+
+    /// Agent metadata (from Hello message).
+    pub agent_version: Option<String>,
+    pub agent_os: Option<String>,
+
+    /// Last link speed measurement result.
+    pub last_link_speed: Option<LinkSpeedResult>,
+
+    /// When the current system state was entered.
+    pub state_changed_at: Option<DateTime<Utc>>,
+
+    /// Last server info from agent heartbeat.
+    pub last_server_info: Option<ServerInfo>,
 }
 
 impl CoordinatorState {
@@ -91,6 +104,11 @@ impl CoordinatorState {
             shutdown_sync_completed: false,
             unstable_data_node: None,
             events: std::collections::VecDeque::with_capacity(200),
+            agent_version: None,
+            agent_os: None,
+            last_link_speed: None,
+            state_changed_at: Some(Utc::now()),
+            last_server_info: None,
         }
     }
 
@@ -108,6 +126,7 @@ impl CoordinatorState {
 
         info!(%old, %new, "State transition");
         self.system_state = new;
+        self.state_changed_at = Some(Utc::now());
 
         if let Err(e) = state_persist::save_state(
             &self.config.general.state_file,

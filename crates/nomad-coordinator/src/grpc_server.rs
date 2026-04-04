@@ -13,6 +13,8 @@ use tracing::{info, warn};
 use nomad_core::events::HookPoint;
 use nomad_core::state::SystemState;
 use nomad_plugin::registry::PluginRegistry;
+use nomad_proxy::VelocityClient;
+use nomad_proxy::protocol::VelocityResponse;
 use nomad_proto::nomad::v1::agent_service_server::{AgentService, AgentServiceServer};
 use nomad_proto::nomad::v1::control_service_server::{ControlService, ControlServiceServer};
 use nomad_proto::nomad::v1::*;
@@ -67,6 +69,10 @@ impl AgentService for AgentServiceImpl {
                 s.agent_tx = None;
                 s.agent_shutting_down = false;
                 s.shutdown_sync_completed = false;
+                s.agent_version = None;
+                s.agent_os = None;
+                s.last_server_info = None;
+                s.last_link_speed = None;
                 let hostname = s.agent_hostname.clone().unwrap_or_default();
                 info!(%hostname, graceful, sync_done, "Agent disconnected");
                 registry
@@ -118,6 +124,8 @@ async fn handle_agent_message(
                 let mut s = state.write().await;
                 s.agent_connected = true;
                 s.agent_hostname = Some(hello.hostname.clone());
+                s.agent_version = Some(hello.agent_version.clone());
+                s.agent_os = Some(hello.os.clone());
                 s.last_heartbeat = Some(Instant::now());
                 registry.read().await.dispatch(&HookPoint::AgentConnected {
                     hostname: hello.hostname.clone(),
@@ -139,6 +147,7 @@ async fn handle_agent_message(
             s.last_heartbeat = Some(Instant::now());
             if let Some(ref info) = hb.server_info {
                 let player_count = info.player_count;
+                s.last_server_info = Some(*info);
                 let hostname = s.agent_hostname.clone().unwrap_or_default();
                 drop(s);
                 registry.read().await.dispatch(&HookPoint::AgentHeartbeat {
@@ -257,6 +266,7 @@ async fn handle_agent_message(
         Some(agent_message::Payload::LinkSpeedReport(report)) => {
             if let Some(ref result) = report.result {
                 info!(bandwidth = result.bandwidth_bytes_per_sec, latency_us = result.latency_us, "Link speed report");
+                state.write().await.last_link_speed = Some(*result);
                 registry.read().await.dispatch(&HookPoint::LinkSpeedMeasured {
                     bandwidth_bps: result.bandwidth_bytes_per_sec,
                     latency_us: result.latency_us,
@@ -316,16 +326,77 @@ impl ControlService for ControlServiceImpl {
             error: c.error,
         }).collect();
 
+        // Convert state_changed_at to prost Timestamp
+        let state_since = s.state_changed_at.map(|dt| {
+            prost_types::Timestamp::from(std::time::SystemTime::from(dt))
+        });
+
+        // Build active_server from agent heartbeat data or homelab process
+        let active_server = if s.agent_connected {
+            s.last_server_info
+        } else {
+            // For homelab, build ServerInfo from local process manager
+            let mut mc = s.homelab_mc.lock().await;
+            let running = mc.is_running();
+            let status = if running {
+                McServerStatus::Running
+            } else {
+                McServerStatus::Stopped
+            };
+            let pid = mc.pid().map(|p| p as i32);
+            let port = if running { Some(s.config.minecraft.server_port as u32) } else { None };
+            Some(ServerInfo {
+                status: status.into(),
+                player_count: None,
+                max_players: None,
+                pid,
+                port,
+            })
+        };
+
+        let last_link_speed = s.last_link_speed;
+        let agent_version = s.agent_version.clone();
+        let agent_os = s.agent_os.clone();
+        let last_heartbeat_ms = s.last_heartbeat.map(|t| t.elapsed().as_millis() as u64);
+        let state_val = map_state(s.system_state).into();
+        let agent_connected = s.agent_connected;
+        let agent_hostname = s.agent_hostname.clone();
+        let last_sync_time = s.last_successful_sync.map(|t| t.to_rfc3339());
+        let sync_error = s.sync_failure_reason.clone();
+
+        // Query Velocity proxy for status (best-effort, don't fail if unavailable)
+        let velocity_addr = s.config.proxy.velocity_command_addr.clone();
+        drop(s); // Release lock before network call
+
+        let (proxy_status, active_backend, proxy_player_count) =
+            match velocity_addr.parse::<SocketAddr>() {
+                Ok(addr) => {
+                    match VelocityClient::new(addr).get_status().await {
+                        Ok(VelocityResponse::Status { active_backend, player_count, status }) => {
+                            (Some(format!("{status:?}").to_lowercase()), Some(active_backend), Some(player_count))
+                        }
+                        _ => (None, None, None),
+                    }
+                }
+                Err(_) => (None, None, None),
+            };
+
         Ok(Response::new(GetStatusResponse {
-            state: map_state(s.system_state).into(),
-            state_since: None,
-            agent_connected: s.agent_connected,
-            agent_hostname: s.agent_hostname.clone(),
-            active_server: None,
-            last_link_speed: None,
+            state: state_val,
+            state_since,
+            agent_connected,
+            agent_hostname,
+            active_server,
+            last_link_speed,
             tools,
-            last_sync_time: s.last_successful_sync.map(|t| t.to_rfc3339()),
-            sync_error: s.sync_failure_reason.clone(),
+            last_sync_time,
+            sync_error,
+            proxy_status,
+            active_backend,
+            proxy_player_count,
+            agent_version,
+            agent_os,
+            last_heartbeat_ms,
         }))
     }
 

@@ -51,17 +51,20 @@ pub async fn run_agent_loop(
 
             let server_info = {
                 let mut ex = heartbeat_executor.lock().await;
-                let status = if ex.is_running() {
+                let running = ex.is_running();
+                let status = if running {
                     McServerStatus::Running
                 } else {
                     McServerStatus::Stopped
                 };
+                let pid = ex.pid().map(|p| p as i32);
+                let port = if running { Some(ex.server_port() as u32) } else { None };
                 Some(ServerInfo {
                     status: status.into(),
                     player_count: None,
                     max_players: None,
-                    pid: None,
-                    port: None,
+                    pid,
+                    port,
                 })
             };
 
