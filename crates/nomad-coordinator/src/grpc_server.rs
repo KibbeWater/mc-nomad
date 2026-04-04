@@ -643,6 +643,35 @@ impl ControlService for ControlServiceImpl {
             message: "Reset initiated — recovering to HomelabActive".into(),
         }))
     }
+
+    async fn refresh_proxy(
+        &self,
+        _request: Request<RefreshProxyRequest>,
+    ) -> Result<Response<RefreshProxyResponse>, Status> {
+        info!("Refresh proxy requested");
+
+        let (system_state, config) = {
+            let s = self.state.read().await;
+            (s.system_state, s.config.clone())
+        };
+
+        match orchestrator::refresh_proxy(&config, system_state).await {
+            Ok(msg) => {
+                info!(%msg, "Proxy refresh succeeded");
+                Ok(Response::new(RefreshProxyResponse {
+                    accepted: true,
+                    message: msg,
+                }))
+            }
+            Err(e) => {
+                warn!(error = %e, "Proxy refresh failed");
+                Ok(Response::new(RefreshProxyResponse {
+                    accepted: false,
+                    message: format!("Proxy refresh failed: {e}"),
+                }))
+            }
+        }
+    }
 }
 
 // === Server startup ===

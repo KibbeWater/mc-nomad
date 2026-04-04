@@ -51,6 +51,8 @@ enum Commands {
     Reset,
     /// Gracefully shut down the PC server (warns players, syncs, recovers homelab)
     Shutdown,
+    /// Re-push coordinator state to the Velocity proxy (use after proxy restart)
+    RefreshProxy,
 }
 
 #[tokio::main]
@@ -223,6 +225,13 @@ async fn main() -> Result<()> {
                 .await?
                 .into_inner();
             println!("{}: {}", if resp.accepted { "Accepted" } else { "Rejected" }, resp.message);
+        }
+        Commands::RefreshProxy => {
+            let resp = client
+                .refresh_proxy(Request::new(RefreshProxyRequest {}))
+                .await?
+                .into_inner();
+            println!("{}: {}", if resp.accepted { "OK" } else { "Failed" }, resp.message);
         }
         Commands::Check { .. } => unreachable!(),
     }

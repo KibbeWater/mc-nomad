@@ -108,6 +108,15 @@ message GracefulShutdownResponse {
     string message = 2;
 }
 
+// === Refresh Proxy ===
+
+message RefreshProxyRequest {}
+
+message RefreshProxyResponse {
+    bool accepted = 1;
+    string message = 2;
+}
+
 // === Service ===
 
 service ControlService {
@@ -119,4 +128,5 @@ service ControlService {
     rpc Reset(ResetRequest) returns (ResetResponse);
     rpc SendConsoleCommand(SendConsoleCommandRequest) returns (SendConsoleCommandResponse);
     rpc GracefulShutdown(GracefulShutdownRequest) returns (GracefulShutdownResponse);
+    rpc RefreshProxy(RefreshProxyRequest) returns (RefreshProxyResponse);
 }
