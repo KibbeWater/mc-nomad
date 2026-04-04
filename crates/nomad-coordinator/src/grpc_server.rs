@@ -221,8 +221,11 @@ async fn handle_agent_message(
                     }
 
                     // Rsync PC → homelab while the PC is still alive
-                    let config = state.read().await.config.clone();
-                    let rsync_runner = orchestrator::build_rsync_runner(&config);
+                    let (config, agent_os) = {
+                        let s = state.read().await;
+                        (s.config.clone(), s.agent_os.clone())
+                    };
+                    let rsync_runner = orchestrator::build_rsync_runner(&config, agent_os.as_deref());
                     let source = orchestrator::remote_rsync_path(&config);
                     let dest = orchestrator::local_rsync_path(&config);
                     info!(%source, %dest, "Shutdown sync: PC → homelab");
@@ -461,12 +464,13 @@ impl ControlService for ControlServiceImpl {
         }
 
         let config = s.config.clone();
+        let agent_os = s.agent_os.clone();
         drop(s);
 
         let state = self.state.clone();
         let registry = self.registry.clone();
         tokio::spawn(async move {
-            let runner = orchestrator::build_rsync_runner(&config);
+            let runner = orchestrator::build_rsync_runner(&config, agent_os.as_deref());
             let source = orchestrator::remote_rsync_path(&config);
             let dest = orchestrator::local_rsync_path(&config);
             match runner.sync(&source, &dest, true).await {

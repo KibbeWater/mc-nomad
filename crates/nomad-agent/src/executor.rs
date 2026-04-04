@@ -52,7 +52,11 @@ impl Executor {
                 config.minecraft.server_dir.clone(),
                 config.minecraft.start_command.clone(),
             ),
-            rsync_runner: RsyncRunner::new(&config.sync.rsync_binary),
+            rsync_runner: {
+                let mut r = RsyncRunner::new(&config.sync.rsync_binary);
+                r.windows_compat = cfg!(windows);
+                r
+            },
             rcon_addr,
             rcon_password: config.minecraft.rcon_password.clone(),
             save_timeout_secs: config.minecraft.save_timeout_secs,

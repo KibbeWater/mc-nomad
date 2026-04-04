@@ -274,17 +274,17 @@ async fn periodic_background_sync(
     loop {
         tokio::time::sleep(interval).await;
 
-        let config = {
+        let (config, agent_os) = {
             let s = state.read().await;
             if s.system_state != nomad_core::state::SystemState::PcActive || !s.agent_connected {
                 continue;
             }
-            s.config.clone()
+            (s.config.clone(), s.agent_os.clone())
         };
 
         info!("Starting periodic background sync (PC → homelab)");
 
-        let runner = orchestrator::build_rsync_runner(&config);
+        let runner = orchestrator::build_rsync_runner(&config, agent_os.as_deref());
         let source = orchestrator::remote_rsync_path(&config);
         let dest = orchestrator::local_rsync_path(&config);
 
