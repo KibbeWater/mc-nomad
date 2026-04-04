@@ -176,6 +176,14 @@ impl Executor {
         self.process_manager.is_running()
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.process_manager.pid()
+    }
+
+    pub fn server_port(&self) -> u16 {
+        self.mc_port
+    }
+
     /// Send a command line to the running MC server's stdin.
     pub async fn send_command(&mut self, command: &str) -> Result<()> {
         self.process_manager

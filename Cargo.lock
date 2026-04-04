@@ -970,6 +970,7 @@ dependencies = [
  "clap",
  "nomad-core",
  "nomad-proto",
+ "prost-types",
  "serde_json",
  "tokio",
  "tonic",
