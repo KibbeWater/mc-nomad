@@ -292,12 +292,22 @@ impl ControlService for ControlServiceImpl {
     ) -> Result<Response<GetStatusResponse>, Status> {
         let s = self.state.read().await;
 
-        let rcon_addr = format!("127.0.0.1:{}", s.config.minecraft.rcon_port);
-        let checks = nomad_core::preflight::coordinator_checks(
-            &s.config.sync.rsync_binary,
-            &s.config.proxy.velocity_command_addr,
-            &rcon_addr,
-        );
+        let checks = match s.system_state {
+            SystemState::PcActive | SystemState::MigratingToHomelab => {
+                nomad_core::preflight::coordinator_base_checks(
+                    &s.config.sync.rsync_binary,
+                    &s.config.proxy.velocity_command_addr,
+                )
+            }
+            _ => {
+                let rcon_addr = format!("127.0.0.1:{}", s.config.minecraft.rcon_port);
+                nomad_core::preflight::coordinator_checks(
+                    &s.config.sync.rsync_binary,
+                    &s.config.proxy.velocity_command_addr,
+                    &rcon_addr,
+                )
+            }
+        };
         let tools: Vec<ToolCheck> = checks.into_iter().map(|c| ToolCheck {
             name: c.name,
             available: c.available,
