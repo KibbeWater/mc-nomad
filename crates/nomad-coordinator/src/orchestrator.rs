@@ -394,7 +394,10 @@ pub async fn migrate_to_pc(
         }
     }
 
-    let config = state.read().await.config.clone();
+    let (config, agent_os) = {
+        let s = state.read().await;
+        (s.config.clone(), s.agent_os.clone())
+    };
 
     // 2. Tell Velocity we're migrating
     let _ = set_velocity_status(&config, ProxyStatus::Migrating).await;
@@ -442,7 +445,7 @@ pub async fn migrate_to_pc(
         let mut s = state.write().await;
         s.unstable_data_node = None;
     } else {
-        let rsync_runner = build_rsync_runner(&config);
+        let rsync_runner = build_rsync_runner(&config, agent_os.as_deref());
         let source = local_rsync_path(&config);
         let destination = remote_rsync_path(&config);
         info!(%source, %destination, "Starting rsync homelab → PC");
@@ -565,7 +568,10 @@ pub async fn migrate_to_homelab(
         }
     }
 
-    let config = state.read().await.config.clone();
+    let (config, agent_os) = {
+        let s = state.read().await;
+        (s.config.clone(), s.agent_os.clone())
+    };
     let _ = set_velocity_status(&config, ProxyStatus::Migrating).await;
 
     // 2. Rsync PC → homelab (skip if already done during graceful shutdown)
@@ -575,7 +581,7 @@ pub async fn migrate_to_homelab(
     if sync_already_done {
         info!("Skipping rsync — already completed during graceful shutdown");
     } else {
-        let rsync_runner = build_rsync_runner(&config);
+        let rsync_runner = build_rsync_runner(&config, agent_os.as_deref());
         let source = remote_rsync_path(&config);
         let destination = local_rsync_path(&config);
         info!(%source, %destination, "Attempting rsync PC → homelab");
@@ -685,7 +691,10 @@ pub async fn graceful_agent_shutdown(
     info!("Countdown complete — stopping PC server");
     send_active_mc_command(state, "say [Server] Shutting down now...").await;
 
-    let config = state.read().await.config.clone();
+    let (config, agent_os) = {
+        let s = state.read().await;
+        (s.config.clone(), s.agent_os.clone())
+    };
 
     // 3. Set up ServerStopped listener BEFORE sending StopServer to avoid race
     let (tx, rx) = tokio::sync::oneshot::channel::<ServerStopped>();
@@ -717,7 +726,7 @@ pub async fn graceful_agent_shutdown(
     }
 
     // 6. Rsync PC → homelab
-    let rsync_runner = build_rsync_runner(&config);
+    let rsync_runner = build_rsync_runner(&config, agent_os.as_deref());
     let source = remote_rsync_path(&config);
     let dest = local_rsync_path(&config);
     info!(%source, %dest, "Graceful shutdown sync: PC → homelab");
@@ -815,11 +824,12 @@ async fn rcon_save_and_stop(addr: SocketAddr, password: &str, save_timeout: Dura
     Ok(())
 }
 
-pub fn build_rsync_runner(config: &CoordinatorConfig) -> RsyncRunner {
+pub fn build_rsync_runner(config: &CoordinatorConfig, agent_os: Option<&str>) -> RsyncRunner {
     let mut runner = RsyncRunner::new(&config.sync.rsync_binary);
     runner.ssh_key = config.sync.ssh_key.clone();
     runner.max_retries = config.sync.max_retries;
     runner.filter = config.sync.resolve_filter();
+    runner.windows_compat = agent_os == Some("windows");
     runner
 }
 

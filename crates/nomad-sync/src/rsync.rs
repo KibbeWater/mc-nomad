@@ -30,6 +30,9 @@ pub struct RsyncRunner {
     pub ssh_key: Option<PathBuf>,
     pub filter: ResolvedFilter,
     pub max_retries: u32,
+    /// When true, avoid syncing permission/ownership metadata to prevent
+    /// breaking Windows ACL inheritance (replaces `-a` with `-rlt` flags).
+    pub windows_compat: bool,
 }
 
 impl RsyncRunner {
@@ -39,6 +42,7 @@ impl RsyncRunner {
             ssh_key: None,
             filter: ResolvedFilter::Exclude(Vec::new()),
             max_retries: 3,
+            windows_compat: false,
         }
     }
 
@@ -60,7 +64,11 @@ impl RsyncRunner {
             info!("rsync [{attempt}/{}]: {source} → {destination}", self.max_retries);
 
             let mut cmd = Command::new(&self.rsync_binary);
-            cmd.arg("-avz").arg("--stats");
+            if self.windows_compat {
+                cmd.args(["-rltvz", "--no-p", "--no-g", "--no-o", "--chmod=ugo=rwX", "--stats"]);
+            } else {
+                cmd.args(["-avz", "--stats"]);
+            }
 
             if delete {
                 cmd.arg("--delete");
@@ -201,5 +209,6 @@ mod tests {
         assert!(runner.ssh_key.is_none());
         assert_eq!(runner.max_retries, 3);
         assert!(matches!(runner.filter, ResolvedFilter::Exclude(ref v) if v.is_empty()));
+        assert!(!runner.windows_compat);
     }
 }
