@@ -56,7 +56,7 @@ impl Executor {
             rcon_addr,
             rcon_password: config.minecraft.rcon_password.clone(),
             save_timeout_secs: config.minecraft.save_timeout_secs,
-            mc_port: 25565,
+            mc_port: config.minecraft.server_port,
         }
     }
 

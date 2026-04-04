@@ -38,6 +38,9 @@ pub struct GrpcConfig {
 pub struct MinecraftConfig {
     pub server_dir: PathBuf,
     pub start_command: String,
+    /// Minecraft game port for SLP readiness checks.
+    #[serde(default = "default_server_port")]
+    pub server_port: u16,
     pub rcon_port: u16,
     pub rcon_password: String,
     /// Timeout in seconds to wait for `save-all flush` to complete.
@@ -238,6 +241,9 @@ fn default_log_level() -> String {
 }
 fn default_log_format() -> String {
     "pretty".into()
+}
+fn default_server_port() -> u16 {
+    25565
 }
 fn default_save_timeout() -> u64 {
     60

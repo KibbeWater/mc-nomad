@@ -215,8 +215,7 @@ pub async fn ensure_homelab_running(
     }
 
     // Wait for SLP readiness
-    // TODO: make homelab MC port configurable instead of hardcoded
-    let mc_addr = SocketAddr::from(([127, 0, 0, 1], 25566));
+    let mc_addr = SocketAddr::from(([127, 0, 0, 1], config.minecraft.server_port));
     let mut ready = false;
     for _ in 0..120 {
         if check_server_ready(mc_addr, Duration::from_secs(2)).await {
