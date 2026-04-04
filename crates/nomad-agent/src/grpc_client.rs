@@ -298,6 +298,14 @@ async fn graceful_shutdown(
             }
         } else {
             info!("MC server not running, nothing to stop");
+            // Still notify coordinator so it doesn't hang waiting for ServerStopped
+            let stopped = AgentMessage {
+                payload: Some(agent_message::Payload::ServerStopped(ServerStopped {
+                    exit_code: 0,
+                    was_graceful: true,
+                })),
+            };
+            let _ = tx.send(stopped).await;
         }
     }
 

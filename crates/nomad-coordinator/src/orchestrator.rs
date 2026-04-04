@@ -858,10 +858,39 @@ async fn set_velocity_active(config: &CoordinatorConfig, backend: &str) -> Resul
 }
 
 async fn wait_for_server_ready(state: &Arc<RwLock<CoordinatorState>>) -> Result<ServerReady> {
-    let (tx, rx) = oneshot::channel();
-    state.write().await.pending_server_ready = Some(tx);
-    tokio::time::timeout(Duration::from_secs(300), rx)
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out waiting for ServerReady (5 min)"))?
-        .map_err(|_| anyhow::anyhow!("ServerReady channel dropped"))
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (stopped_tx, stopped_rx) = oneshot::channel();
+    {
+        let mut s = state.write().await;
+        s.pending_server_ready = Some(ready_tx);
+        s.pending_server_stopped = Some(stopped_tx);
+    }
+
+    let result = tokio::time::timeout(Duration::from_secs(300), async {
+        tokio::select! {
+            ready = ready_rx => {
+                ready.map_err(|_| anyhow::anyhow!("ServerReady channel dropped"))
+            }
+            stopped = stopped_rx => {
+                match stopped {
+                    Ok(s) => Err(anyhow::anyhow!(
+                        "Server stopped before becoming ready (exit_code={}, graceful={})",
+                        s.exit_code, s.was_graceful
+                    )),
+                    Err(_) => Err(anyhow::anyhow!("ServerStopped channel dropped")),
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out waiting for ServerReady (5 min)"))?;
+
+    // Clean up whichever channel wasn't consumed
+    {
+        let mut s = state.write().await;
+        s.pending_server_ready.take();
+        s.pending_server_stopped.take();
+    }
+
+    result
 }
