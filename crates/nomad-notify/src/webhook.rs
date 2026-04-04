@@ -73,3 +73,58 @@ pub const COLOR_GREEN: u32 = 0x2ECC71;
 pub const COLOR_RED: u32 = 0xE74C3C;
 pub const COLOR_YELLOW: u32 = 0xF1C40F;
 pub const COLOR_BLUE: u32 = 0x3498DB;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_constants_valid() {
+        // All colors should be valid 24-bit RGB values (max 0xFFFFFF)
+        let colors = [COLOR_GREEN, COLOR_RED, COLOR_YELLOW, COLOR_BLUE];
+        for color in colors {
+            assert!(color <= 0xFFFFFF, "Color {color:#X} exceeds 24-bit range");
+        }
+
+        // Verify specific values
+        assert_eq!(COLOR_GREEN, 0x2ECC71);
+        assert_eq!(COLOR_RED, 0xE74C3C);
+        assert_eq!(COLOR_YELLOW, 0xF1C40F);
+        assert_eq!(COLOR_BLUE, 0x3498DB);
+    }
+
+    #[test]
+    fn webhook_sender_new() {
+        let sender = WebhookSender::new("https://discord.com/api/webhooks/test");
+        assert_eq!(sender.url, "https://discord.com/api/webhooks/test");
+    }
+
+    #[test]
+    fn discord_embed_serialization() {
+        let embed = DiscordEmbed {
+            title: "Migration".to_string(),
+            description: "Server migrating to PC".to_string(),
+            color: COLOR_GREEN,
+            timestamp: "2024-01-01T00:00:00Z".to_string(),
+        };
+        let json = serde_json::to_string(&embed).unwrap();
+        assert!(json.contains(r#""title":"Migration""#));
+        assert!(json.contains(r#""description":"Server migrating to PC""#));
+        assert!(json.contains(&format!(r#""color":{}"#, COLOR_GREEN)));
+    }
+
+    #[test]
+    fn discord_webhook_serialization() {
+        let webhook = DiscordWebhook {
+            embeds: vec![DiscordEmbed {
+                title: "Test".to_string(),
+                description: "Desc".to_string(),
+                color: COLOR_BLUE,
+                timestamp: "2024-01-01T00:00:00Z".to_string(),
+            }],
+        };
+        let json = serde_json::to_string(&webhook).unwrap();
+        assert!(json.contains(r#""embeds":[{"#));
+        assert!(json.contains(r#""title":"Test""#));
+    }
+}

@@ -78,3 +78,15 @@ impl SnapshotManager {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_manager_new() {
+        let mgr = SnapshotManager::new("/tmp/snapshots", 5);
+        assert_eq!(mgr.snapshot_dir, PathBuf::from("/tmp/snapshots"));
+        assert_eq!(mgr.retention_count, 5);
+    }
+}

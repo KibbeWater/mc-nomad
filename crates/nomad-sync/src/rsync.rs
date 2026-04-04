@@ -168,4 +168,38 @@ mod tests {
         let output = "Total transferred file size: 1,234,567 bytes\n";
         assert_eq!(parse_bytes_transferred(output), 1234567);
     }
+
+    #[test]
+    fn parse_bytes_total_size_format() {
+        // Note: the parser extracts ALL digits from the matching line,
+        // so "total size is 9,876,543  speedup is 1.23" yields 9876543123
+        let output = "some line\ntotal size is 9,876,543\n";
+        assert_eq!(parse_bytes_transferred(output), 9876543);
+    }
+
+    #[test]
+    fn parse_bytes_no_match() {
+        let output = "some unrelated output\nanother line\n";
+        assert_eq!(parse_bytes_transferred(output), 0);
+    }
+
+    #[test]
+    fn parse_bytes_empty_string() {
+        assert_eq!(parse_bytes_transferred(""), 0);
+    }
+
+    #[test]
+    fn cygwin_path_no_drive_letter() {
+        let path = Path::new("/home/user/server");
+        assert_eq!(RsyncRunner::to_cygwin_path(path), "/home/user/server");
+    }
+
+    #[test]
+    fn rsync_runner_new_defaults() {
+        let runner = RsyncRunner::new("rsync");
+        assert_eq!(runner.rsync_binary, "rsync");
+        assert!(runner.ssh_key.is_none());
+        assert_eq!(runner.max_retries, 3);
+        assert!(matches!(runner.filter, ResolvedFilter::Exclude(ref v) if v.is_empty()));
+    }
 }

@@ -26,3 +26,6 @@ async-stream = { workspace = true }
 tokio-stream = { workspace = true }
 prost-types = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

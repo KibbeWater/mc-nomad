@@ -58,3 +58,19 @@ pub async fn measure_link_speed(
         latency_us,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_test_result_clone() {
+        let result = SpeedTestResult {
+            bandwidth_bps: 1_000_000,
+            latency_us: 500,
+        };
+        let cloned = result.clone();
+        assert_eq!(cloned.bandwidth_bps, 1_000_000);
+        assert_eq!(cloned.latency_us, 500);
+    }
+}

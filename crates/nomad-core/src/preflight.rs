@@ -156,3 +156,42 @@ fn resolve_path(binary: &str) -> Option<String> {
             }
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_check_ok_constructor() {
+        let check = ToolCheck::ok("test-tool", "1.0.0".to_string(), Some("/usr/bin/test".to_string()));
+        assert!(check.available);
+        assert_eq!(check.name, "test-tool");
+        assert_eq!(check.version.as_deref(), Some("1.0.0"));
+        assert_eq!(check.path.as_deref(), Some("/usr/bin/test"));
+        assert!(check.error.is_none());
+    }
+
+    #[test]
+    fn tool_check_missing_constructor() {
+        let check = ToolCheck::missing("test-tool", "not found");
+        assert!(!check.available);
+        assert_eq!(check.name, "test-tool");
+        assert!(check.version.is_none());
+        assert!(check.path.is_none());
+        assert_eq!(check.error.as_deref(), Some("not found"));
+    }
+
+    #[test]
+    fn check_tcp_port_unreachable() {
+        let check = check_tcp_port("test", "127.0.0.1:19999");
+        assert!(!check.available);
+        assert!(check.error.is_some());
+    }
+
+    #[test]
+    fn check_tcp_port_invalid_addr() {
+        let check = check_tcp_port("test", "not-a-valid-addr");
+        assert!(!check.available);
+        assert!(check.error.is_some());
+    }
+}

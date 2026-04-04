@@ -72,3 +72,93 @@ struct PersistedState {
     #[serde(default)]
     last_successful_sync: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[tokio::test]
+    async fn save_and_load_roundtrip_homelab_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        save_state(&path, SystemState::HomelabActive, None).await.unwrap();
+        let (state, sync_time) = load_state(&path).await;
+        assert_eq!(state, SystemState::HomelabActive);
+        assert!(sync_time.is_none());
+    }
+
+    #[tokio::test]
+    async fn save_and_load_roundtrip_pc_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        let sync = Some(Utc::now());
+        save_state(&path, SystemState::PcActive, sync).await.unwrap();
+        let (state, sync_time) = load_state(&path).await;
+        assert_eq!(state, SystemState::PcActive);
+        assert!(sync_time.is_some());
+    }
+
+    #[tokio::test]
+    async fn save_and_load_roundtrip_unstable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        save_state(&path, SystemState::Unstable, None).await.unwrap();
+        let (state, _) = load_state(&path).await;
+        assert_eq!(state, SystemState::Unstable);
+    }
+
+    #[tokio::test]
+    async fn load_migrating_to_pc_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        save_state(&path, SystemState::MigratingToPc, None).await.unwrap();
+        let (state, _) = load_state(&path).await;
+        assert_eq!(state, SystemState::HomelabActive);
+    }
+
+    #[tokio::test]
+    async fn load_migrating_to_homelab_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        save_state(&path, SystemState::MigratingToHomelab, None).await.unwrap();
+        let (state, _) = load_state(&path).await;
+        assert_eq!(state, SystemState::HomelabActive);
+    }
+
+    #[tokio::test]
+    async fn load_missing_file_returns_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nope.json");
+
+        let (state, sync_time) = load_state(&path).await;
+        assert_eq!(state, SystemState::HomelabActive);
+        assert!(sync_time.is_none());
+    }
+
+    #[tokio::test]
+    async fn load_corrupt_json_returns_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        tokio::fs::write(&path, "{{not valid json").await.unwrap();
+        let (state, sync_time) = load_state(&path).await;
+        assert_eq!(state, SystemState::HomelabActive);
+        assert!(sync_time.is_none());
+    }
+
+    #[tokio::test]
+    async fn save_creates_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").join("b").join("state.json");
+
+        save_state(&path, SystemState::PcActive, None).await.unwrap();
+        let (state, _) = load_state(&path).await;
+        assert_eq!(state, SystemState::PcActive);
+    }
+}

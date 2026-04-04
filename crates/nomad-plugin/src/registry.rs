@@ -67,3 +67,152 @@ impl Default for PluginRegistry {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    struct TestPlugin {
+        name: String,
+        event_count: Arc<AtomicU32>,
+        shutdown_count: Arc<AtomicU32>,
+    }
+
+    impl TestPlugin {
+        fn new(name: &str) -> (Self, Arc<AtomicU32>, Arc<AtomicU32>) {
+            let event_count = Arc::new(AtomicU32::new(0));
+            let shutdown_count = Arc::new(AtomicU32::new(0));
+            (
+                Self {
+                    name: name.to_string(),
+                    event_count: event_count.clone(),
+                    shutdown_count: shutdown_count.clone(),
+                },
+                event_count,
+                shutdown_count,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for TestPlugin {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn on_event(&self, _hook: &HookPoint) -> anyhow::Result<()> {
+            self.event_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        async fn on_shutdown(&self) -> anyhow::Result<()> {
+            self.shutdown_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    struct FailingPlugin;
+
+    #[async_trait]
+    impl Plugin for FailingPlugin {
+        fn name(&self) -> &str {
+            "failing"
+        }
+        async fn on_init(&mut self) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("init failed"))
+        }
+        async fn on_event(&self, _hook: &HookPoint) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ErrorPlugin;
+
+    #[async_trait]
+    impl Plugin for ErrorPlugin {
+        fn name(&self) -> &str {
+            "error-plugin"
+        }
+        async fn on_event(&self, _hook: &HookPoint) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("event error"))
+        }
+    }
+
+    #[tokio::test]
+    async fn new_registry_empty() {
+        let registry = PluginRegistry::new();
+        assert_eq!(registry.plugin_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_registry_empty() {
+        let registry = PluginRegistry::default();
+        assert_eq!(registry.plugin_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn register_successful_plugin() {
+        let mut registry = PluginRegistry::new();
+        let (plugin, event_count, _) = TestPlugin::new("test");
+        registry.register(Box::new(plugin)).await;
+        assert_eq!(registry.plugin_count(), 1);
+
+        let hook = HookPoint::AgentConnected { hostname: "pc".into() };
+        registry.dispatch(&hook).await;
+        assert_eq!(event_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn register_failing_plugin() {
+        let mut registry = PluginRegistry::new();
+        registry.register(Box::new(FailingPlugin)).await;
+        assert_eq!(registry.plugin_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dispatch_to_multiple() {
+        let mut registry = PluginRegistry::new();
+        let (p1, count1, _) = TestPlugin::new("p1");
+        let (p2, count2, _) = TestPlugin::new("p2");
+        let (p3, count3, _) = TestPlugin::new("p3");
+        registry.register(Box::new(p1)).await;
+        registry.register(Box::new(p2)).await;
+        registry.register(Box::new(p3)).await;
+        assert_eq!(registry.plugin_count(), 3);
+
+        let hook = HookPoint::AgentConnected { hostname: "pc".into() };
+        registry.dispatch(&hook).await;
+
+        assert_eq!(count1.load(Ordering::Relaxed), 1);
+        assert_eq!(count2.load(Ordering::Relaxed), 1);
+        assert_eq!(count3.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_error_non_blocking() {
+        let mut registry = PluginRegistry::new();
+        let (good_plugin, good_count, _) = TestPlugin::new("good");
+        registry.register(Box::new(ErrorPlugin)).await;
+        registry.register(Box::new(good_plugin)).await;
+        assert_eq!(registry.plugin_count(), 2);
+
+        let hook = HookPoint::AgentConnected { hostname: "pc".into() };
+        registry.dispatch(&hook).await;
+        // The good plugin should still receive the event despite error plugin failing
+        assert_eq!(good_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_plugins() {
+        let mut registry = PluginRegistry::new();
+        let (p1, _, shutdown1) = TestPlugin::new("p1");
+        let (p2, _, shutdown2) = TestPlugin::new("p2");
+        registry.register(Box::new(p1)).await;
+        registry.register(Box::new(p2)).await;
+
+        registry.shutdown().await;
+        assert_eq!(shutdown1.load(Ordering::Relaxed), 1);
+        assert_eq!(shutdown2.load(Ordering::Relaxed), 1);
+    }
+}
