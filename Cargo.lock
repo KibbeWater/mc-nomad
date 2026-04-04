@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-coordinator"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-notify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "nomad-core",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-process"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nomad-core",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nomad-core",
  "serde",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-rcon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nomad-core",
  "thiserror",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "nomad-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "nomad-core",
