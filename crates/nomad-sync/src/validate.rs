@@ -29,7 +29,7 @@ pub async fn validate_permissions(dir: &Path) -> Result<ValidationResult, Valida
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || validate_permissions_blocking(&dir))
         .await
-        .map_err(|e| ValidationError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?
+        .map_err(|e| ValidationError::Io(std::io::Error::other(e)))?
 }
 
 fn validate_permissions_blocking(dir: &Path) -> Result<ValidationResult, ValidationError> {
