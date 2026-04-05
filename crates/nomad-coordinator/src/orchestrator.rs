@@ -45,6 +45,7 @@ pub struct CoordinatorState {
     pub pending_server_ready: Option<oneshot::Sender<ServerReady>>,
     pub pending_server_stopped: Option<oneshot::Sender<ServerStopped>>,
     pub pending_sync_complete: Option<oneshot::Sender<SyncComplete>>,
+    pub pending_permission_validation: Option<oneshot::Sender<PermissionValidationResult>>,
 
     /// Sync tracking (persisted).
     pub last_successful_sync: Option<DateTime<Utc>>,
@@ -98,6 +99,7 @@ impl CoordinatorState {
             pending_server_ready: None,
             pending_server_stopped: None,
             pending_sync_complete: None,
+            pending_permission_validation: None,
             last_successful_sync: None,
             sync_failure_reason: None,
             agent_shutting_down: false,
@@ -479,6 +481,49 @@ pub async fn migrate_to_pc(
         }
     }
 
+    // 5b. Validate file permissions on the remote PC
+    {
+        let remote_dir = config.sync.remote_server_dir.display().to_string();
+        match validate_remote_permissions(state, &remote_dir).await {
+            Ok(result) if result.success => {
+                info!(files_checked = result.files_checked, "Remote permission validation passed");
+            }
+            Ok(result) => {
+                let reason = format!(
+                    "Permission validation failed on PC: {}/{} files inaccessible, first: {}",
+                    result.failures_count,
+                    result.files_checked,
+                    result.failed_paths.first().map(|s| s.as_str()).unwrap_or("unknown"),
+                );
+                error!(%reason, "Post-sync validation failed — entering Unstable");
+                let reg = registry.read().await;
+                let mut s = state.write().await;
+                s.sync_failure_reason = Some(reason.clone());
+                s.unstable_data_node = Some("homelab".to_string());
+                let _ = s.transition(&Trigger::SyncFailed { reason: reason.clone() }, &reg).await;
+                reg.dispatch(&HookPoint::Unstable { reason }).await;
+                drop(s);
+                drop(reg);
+                enter_unstable(&state.read().await.config.clone(), &state.read().await.homelab_mc.clone()).await;
+                return;
+            }
+            Err(e) => {
+                let reason = format!("Permission validation communication error: {e}");
+                error!(%reason, "Post-sync validation failed — entering Unstable");
+                let reg = registry.read().await;
+                let mut s = state.write().await;
+                s.sync_failure_reason = Some(reason.clone());
+                s.unstable_data_node = Some("homelab".to_string());
+                let _ = s.transition(&Trigger::SyncFailed { reason: reason.clone() }, &reg).await;
+                reg.dispatch(&HookPoint::Unstable { reason }).await;
+                drop(s);
+                drop(reg);
+                enter_unstable(&state.read().await.config.clone(), &state.read().await.homelab_mc.clone()).await;
+                return;
+            }
+        }
+    }
+
     // 6. Tell agent to start MC server
     {
         let s = state.read().await;
@@ -596,6 +641,14 @@ pub async fn migrate_to_homelab(
                     bytes_transferred: result.bytes_transferred,
                     duration_ms: result.duration_ms,
                 }).await;
+
+                // Validate local permissions after sync
+                if let Err(e) = validate_local_permissions(&config.minecraft.server_dir).await {
+                    warn!(error = %e, "Local permission validation failed after PC → homelab sync");
+                    sync_failed = true;
+                    sync_error = Some(e.to_string());
+                    state.write().await.sync_failure_reason = Some(e.to_string());
+                }
             }
             Err(e) => {
                 warn!(error = %e, "Rsync from PC failed");
@@ -743,7 +796,16 @@ pub async fn graceful_agent_shutdown(
                 bytes_transferred: result.bytes_transferred,
                 duration_ms: result.duration_ms,
             }).await;
-            true
+
+            // Validate local permissions after sync
+            match validate_local_permissions(&config.minecraft.server_dir).await {
+                Ok(()) => true,
+                Err(e) => {
+                    error!(error = %e, "Permission validation failed after graceful shutdown sync");
+                    state.write().await.sync_failure_reason = Some(e.to_string());
+                    false
+                }
+            }
         }
         Err(e) => {
             error!(error = %e, "Graceful shutdown sync failed");
@@ -853,6 +915,48 @@ pub fn remote_rsync_path(config: &CoordinatorConfig) -> String {
 /// interpret them as remote paths.
 fn normalize_rsync_path(path: &str) -> String {
     path.replace('\\', "/")
+}
+
+/// Send a ValidatePermissions command to the agent and wait for the result.
+async fn validate_remote_permissions(
+    state: &Arc<RwLock<CoordinatorState>>,
+    directory: &str,
+) -> Result<PermissionValidationResult> {
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut s = state.write().await;
+        s.pending_permission_validation = Some(tx);
+        let cmd = CoordinatorMessage {
+            payload: Some(coordinator_message::Payload::ValidatePermissions(
+                ValidatePermissions {
+                    directory: directory.to_string(),
+                },
+            )),
+        };
+        s.send_to_agent(cmd).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(120), rx)
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for permission validation"))?
+        .map_err(|_| anyhow::anyhow!("Permission validation channel dropped"))
+}
+
+/// Validate file permissions locally on the coordinator (homelab).
+async fn validate_local_permissions(directory: &std::path::Path) -> Result<()> {
+    let result = nomad_sync::validate::validate_permissions(directory)
+        .await
+        .map_err(|e| anyhow::anyhow!("Permission validation error: {e}"))?;
+    if result.failures.is_empty() {
+        info!(files_checked = result.files_checked, "Local permission validation passed");
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Permission validation failed: {}/{} files have bad permissions, first: {}",
+            result.failures.len(),
+            result.files_checked,
+            result.failures[0]
+        ))
+    }
 }
 
 async fn set_velocity_status(config: &CoordinatorConfig, status: ProxyStatus) -> Result<()> {

@@ -182,6 +182,12 @@ async fn handle_agent_message(
                 let _ = tx.send(sync.clone());
             }
         }
+        Some(agent_message::Payload::PermissionValidationResult(result)) => {
+            info!(success = result.success, files_checked = result.files_checked, "Permission validation result");
+            if let Some(tx) = state.write().await.pending_permission_validation.take() {
+                let _ = tx.send(result.clone());
+            }
+        }
         Some(agent_message::Payload::ShuttingDown(shutdown)) => {
             let time_remaining_ms = shutdown.time_remaining_ms;
             warn!(reason = %shutdown.reason, time_remaining_ms, "Agent shutting down gracefully");
@@ -244,7 +250,28 @@ async fn handle_agent_message(
                                     duration_ms: result.duration_ms,
                                 },
                             ).await;
-                            true
+
+                            // Validate local permissions after sync
+                            match nomad_sync::validate::validate_permissions(&config.minecraft.server_dir).await {
+                                Ok(v) if v.failures.is_empty() => {
+                                    info!(files_checked = v.files_checked, "Permission validation passed");
+                                    true
+                                }
+                                Ok(v) => {
+                                    let reason = format!(
+                                        "Permission validation failed: {}/{} files inaccessible",
+                                        v.failures.len(), v.files_checked,
+                                    );
+                                    warn!(%reason, "Post-sync permission validation failed");
+                                    state.write().await.sync_failure_reason = Some(reason);
+                                    false
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "Permission validation error");
+                                    state.write().await.sync_failure_reason = Some(e.to_string());
+                                    false
+                                }
+                            }
                         }
                         Err(e) => {
                             warn!(error = %e, "Shutdown sync failed");
