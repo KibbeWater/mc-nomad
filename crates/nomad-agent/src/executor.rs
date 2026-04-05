@@ -38,6 +38,14 @@ pub struct SyncResult {
     pub error_message: Option<String>,
 }
 
+pub struct PermissionResult {
+    pub success: bool,
+    pub files_checked: u32,
+    pub failures_count: u32,
+    pub failed_paths: Vec<String>,
+    pub error_message: Option<String>,
+}
+
 pub struct SpeedResult {
     pub bandwidth_bps: u64,
     pub latency_us: u64,
@@ -174,6 +182,30 @@ impl Executor {
             bandwidth_bps: result.bandwidth_bps,
             latency_us: result.latency_us,
         })
+    }
+
+    /// Validate that all files in a directory have read/write permissions.
+    pub async fn validate_permissions(&self, directory: &str) -> Result<PermissionResult> {
+        let path = std::path::Path::new(directory);
+        match nomad_sync::validate::validate_permissions(path).await {
+            Ok(result) => {
+                let success = result.failures.is_empty();
+                Ok(PermissionResult {
+                    success,
+                    files_checked: result.files_checked,
+                    failures_count: result.failures.len() as u32,
+                    failed_paths: result.failures.into_iter().take(50).collect(),
+                    error_message: None,
+                })
+            }
+            Err(e) => Ok(PermissionResult {
+                success: false,
+                files_checked: 0,
+                failures_count: 0,
+                failed_paths: vec![],
+                error_message: Some(e.to_string()),
+            }),
+        }
     }
 
     pub fn is_running(&mut self) -> bool {

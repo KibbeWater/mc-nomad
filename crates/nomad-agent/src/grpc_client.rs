@@ -493,6 +493,40 @@ async fn handle_command(
                 }
             });
         }
+        Some(coordinator_message::Payload::ValidatePermissions(validate)) => {
+            info!(directory = %validate.directory, "Received VALIDATE_PERMISSIONS command");
+            let exec = executor.clone();
+            let tx = tx.clone();
+            let directory = validate.directory.clone();
+            tokio::spawn(async move {
+                let ex = exec.lock().await;
+                let result = ex.validate_permissions(&directory).await;
+
+                let proto_result = match result {
+                    Ok(r) => nomad_proto::nomad::v1::PermissionValidationResult {
+                        success: r.success,
+                        files_checked: r.files_checked,
+                        failures_count: r.failures_count,
+                        failed_paths: r.failed_paths,
+                        error_message: r.error_message,
+                    },
+                    Err(e) => nomad_proto::nomad::v1::PermissionValidationResult {
+                        success: false,
+                        files_checked: 0,
+                        failures_count: 0,
+                        failed_paths: vec![],
+                        error_message: Some(e.to_string()),
+                    },
+                };
+
+                let msg = AgentMessage {
+                    payload: Some(agent_message::Payload::PermissionValidationResult(
+                        proto_result,
+                    )),
+                };
+                let _ = tx.send(msg).await;
+            });
+        }
         Some(coordinator_message::Payload::ConsoleCommand(cmd)) => {
             info!(command = %cmd.command, "Received CONSOLE_COMMAND");
             let mut ex = executor.lock().await;

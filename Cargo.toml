@@ -64,6 +64,9 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v4", "serde"] }
 hostname = "0.4"
 
+# Filesystem
+walkdir = "2"
+
 # Testing
 tempfile = "3"
 mockall = "0.13"
