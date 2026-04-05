@@ -867,6 +867,24 @@ async fn set_velocity_active(config: &CoordinatorConfig, backend: &str) -> Resul
     Ok(())
 }
 
+/// Re-push the correct proxy state based on the current system state.
+pub async fn refresh_proxy(config: &CoordinatorConfig, system_state: SystemState) -> Result<String> {
+    let (backend, status) = match system_state {
+        SystemState::HomelabActive => ("homelab", ProxyStatus::Online),
+        SystemState::PcActive => ("pc", ProxyStatus::Online),
+        SystemState::MigratingToPc => ("homelab", ProxyStatus::Migrating),
+        SystemState::MigratingToHomelab => ("pc", ProxyStatus::Migrating),
+        SystemState::Unstable => ("homelab", ProxyStatus::Unstable),
+    };
+
+    set_velocity_active(config, backend).await
+        .context("failed to set proxy active backend")?;
+    set_velocity_status(config, status).await
+        .context("failed to set proxy status")?;
+
+    Ok(format!("Proxy refreshed: backend={backend}, status={status:?}"))
+}
+
 async fn wait_for_server_ready(state: &Arc<RwLock<CoordinatorState>>) -> Result<ServerReady> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let (stopped_tx, stopped_rx) = oneshot::channel();
